@@ -12,9 +12,14 @@ BEGIN
         from_loan NVARCHAR(50) NULL,
         to_loan NVARCHAR(50) NULL,
         amount DECIMAL(18,2) NOT NULL,
+        loan_credit_amount DECIMAL(18,2) NULL,
         remark NVARCHAR(1000) NULL
     );
 END;
+GO
+
+IF COL_LENGTH(N'dbo.transaction_tb', N'loan_credit_amount') IS NULL
+    ALTER TABLE dbo.transaction_tb ADD loan_credit_amount DECIMAL(18,2) NULL;
 GO
 
 -- Helpful indexes for account/loan transaction history.

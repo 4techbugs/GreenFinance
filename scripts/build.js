@@ -1,4 +1,4 @@
-const fs = require("fs");
+﻿const fs = require("fs");
 const path = require("path");
 
 const projectRoot = path.resolve(__dirname, "..");
@@ -21,6 +21,7 @@ const deploymentFiles = [
   "Executive_Username_Unique_Migration.sql",
   "PrefixLoan_SQL_Migration.sql",
   "Loan_Profile_Enhancements_Migration.sql",
+  "File_Charge_Migration.sql",
   "PrefixLoan_SQL_Setup.sql"
 ];
 

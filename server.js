@@ -177,6 +177,8 @@ function normalizeProfileFileType(fileType) {
     aadhaarProof: "aadhaarProof",
     pan_proof: "panProof",
     panProof: "panProof",
+    other_document: "otherDocument",
+    otherDocument: "otherDocument",
     self_image: "selfImage",
     selfImage: "selfImage"
   };
@@ -228,6 +230,7 @@ function normalizeAddedLoanRow(row = {}) {
     prefixLoanId: row.prefix_loan_id ?? row.prefixLoanId ?? "",
     loanType: row.loan_type ?? row.loanType ?? "",
     loanAmount: Number(row.loan_amount ?? row.loanAmount ?? 0),
+    fileCharge: Number(row.file_charge ?? row.fileCharge ?? 0),
     remarks: row.remarks ?? "",
     repayAmount: Number(row.repay_amount ?? row.repayAmount ?? 0),
     penaltyFee: Number(row.penalty_fee ?? row.penaltyFee ?? 0),
@@ -1060,7 +1063,7 @@ app.get("/api/loans", async (req, res) => {
       filter = "WHERE assigned_executive_id = @assigned_executive_id OR executive2_id = @assigned_executive_id OR executive3_id = @assigned_executive_id OR LOWER(LTRIM(RTRIM(executive))) = LOWER(LTRIM(RTRIM(@assigned_executive)))";
     }
     const result = await request.query(`
-      SELECT loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, repay_amount, penalty_fee, tenure, emi, remarks,
+      SELECT loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, file_charge, repay_amount, penalty_fee, tenure, emi, remarks,
              start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at
       FROM dbo.added_loans
       ${filter}
@@ -1105,6 +1108,7 @@ app.post("/api/loans", async (req, res) => {
       loanType: payload.loanType || "",
       remarks: String(payload.remarks || "").trim(),
       loanAmount: Number(payload.loanAmount || 0),
+      fileCharge: Math.max(0, Number(payload.fileCharge ?? 0)),
       repayAmount: Number(payload.repayAmount || 0),
       penaltyFee: Math.max(0, Number(payload.penaltyFee ?? 0)),
       tenure: Math.max(0, Number(payload.tenure || 0)),
@@ -1115,6 +1119,11 @@ app.post("/api/loans", async (req, res) => {
       status: "Active",
       savedAt: payload.savedAt || new Date().toISOString()
     };
+
+    if (!Number.isFinite(loan.fileCharge) || loan.fileCharge < 0 || loan.fileCharge > loan.loanAmount) {
+      return res.status(400).json({ ok: false, error: "File Charge must be between 0 and Given Amount." });
+    }
+    const disbursementDebit = loan.loanAmount - loan.fileCharge;
 
     if (loan.repayAmount < loan.loanAmount) {
       return res.status(400).json({ ok: false, error: "Repay Amount must be equal to or greater than Loan Amount." });
@@ -1196,6 +1205,7 @@ app.post("/api/loans", async (req, res) => {
         .input("loan_type", sql.NVarChar(200), loan.loanType)
         .input("remarks", sql.NVarChar(2000), loan.remarks)
         .input("loan_amount", sql.Decimal(18, 2), loan.loanAmount)
+        .input("file_charge", sql.Decimal(18, 2), loan.fileCharge)
         .input("repay_amount", sql.Decimal(18, 2), loan.repayAmount)
         .input("penalty_fee", sql.Decimal(18, 2), loan.penaltyFee)
         .input("tenure", sql.Int, loan.tenure)
@@ -1210,18 +1220,19 @@ app.post("/api/loans", async (req, res) => {
         .input("saved_at", sql.DateTime2, loan.savedAt || new Date())
         .query(`
           INSERT INTO dbo.added_loans
-            (loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, repay_amount, penalty_fee, tenure, emi, start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at, remarks, created_at, updated_at)
+            (loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, file_charge, repay_amount, penalty_fee, tenure, emi, start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at, remarks, created_at, updated_at)
           VALUES
-            (@loan_id, @applicant, @guarantor1, @guarantor2, @prefix_loan_id, @loan_type, @loan_amount, @repay_amount, @penalty_fee, @tenure, @emi, @start_date, @end_date, @executive, @assigned_executive_id, @executive2_id, @executive3_id, @status, @saved_at, @remarks, SYSDATETIME(), SYSDATETIME());
+            (@loan_id, @applicant, @guarantor1, @guarantor2, @prefix_loan_id, @loan_type, @loan_amount, @file_charge, @repay_amount, @penalty_fee, @tenure, @emi, @start_date, @end_date, @executive, @assigned_executive_id, @executive2_id, @executive3_id, @status, @saved_at, @remarks, SYSDATETIME(), SYSDATETIME());
         `);
 
       await new sql.Request(tx)
         .input("from_ac", sql.Int, Number(user.id))
         .input("to_loan", sql.NVarChar(50), loanId)
-        .input("amount", sql.Decimal(18, 2), loan.repayAmount)
+        .input("amount", sql.Decimal(18, 2), disbursementDebit)
+        .input("loan_credit_amount", sql.Decimal(18, 2), loan.loanAmount)
         .query(`
-          INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, remark)
-          VALUES (CAST(SYSDATETIME() AS date), @from_ac, NULL, NULL, @to_loan, @amount, N'Loan disbursed');
+          INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, loan_credit_amount, remark)
+          VALUES (CAST(SYSDATETIME() AS date), @from_ac, NULL, NULL, @to_loan, @amount, @loan_credit_amount, N'Loan disbursed');
         `);
 
       await new sql.Request(tx)
@@ -1297,6 +1308,7 @@ app.put("/api/loans/:id", async (req, res) => {
       loanType: payload.loanType || "",
       remarks: String(payload.remarks || "").trim(),
       loanAmount: Number(payload.loanAmount || 0),
+      fileCharge: Math.max(0, Number(payload.fileCharge ?? 0)),
       repayAmount: Number(payload.repayAmount || 0),
       penaltyFee: Math.max(0, Number(payload.penaltyFee ?? 0)),
       tenure: Number(payload.tenure || 0),
@@ -1318,6 +1330,7 @@ app.put("/api/loans/:id", async (req, res) => {
       .input("loan_type", sql.NVarChar(200), loan.loanType)
       .input("remarks", sql.NVarChar(2000), loan.remarks)
       .input("loan_amount", sql.Decimal(18, 2), loan.loanAmount)
+      .input("file_charge", sql.Decimal(18, 2), loan.fileCharge)
       .input("repay_amount", sql.Decimal(18, 2), loan.repayAmount)
       .input("penalty_fee", sql.Decimal(18, 2), loan.penaltyFee)
       .input("tenure", sql.Int, loan.tenure)
@@ -1339,6 +1352,7 @@ app.put("/api/loans/:id", async (req, res) => {
             loan_type = @loan_type,
             remarks = @remarks,
             loan_amount = @loan_amount,
+            file_charge = @file_charge,
             repay_amount = @repay_amount,
             penalty_fee = @penalty_fee,
             tenure = @tenure,
@@ -1604,25 +1618,32 @@ app.get("/api/reports/accounts/:id/statement", async (req, res) => {
     `);
     const opening = openingResult.recordset[0] || null;
 
+    const profileColumns = await getProfileColumnMap();
     const txResult = await pool.request().input("account_id", sql.Int, accountId).query(`
       SELECT t.id AS transaction_id, t.[date] AS [date], CAST(N'DR' AS NVARCHAR(2)) AS entry_type,
              CAST(t.amount AS DECIMAL(18,2)) AS amount,
              CASE WHEN t.to_loan IS NOT NULL THEN N'Loan Disbursement' ELSE N'Payment' END AS entry,
              COALESCE(t.to_loan, t.from_loan) AS loan_id,
+             p.${profileColumns.nameColumn} AS applicant_name,
              fa.full_name AS from_name, ta.full_name AS to_name
       FROM dbo.transaction_tb t
       LEFT JOIN dbo.executives fa ON fa.executive_id = t.from_ac
       LEFT JOIN dbo.executives ta ON ta.executive_id = t.to_ac
+      LEFT JOIN dbo.added_loans l ON l.loan_id = COALESCE(t.to_loan, t.from_loan)
+      LEFT JOIN dbo.profiles p ON p.profile_id = l.applicant
       WHERE t.from_ac = @account_id
       UNION ALL
       SELECT t.id AS transaction_id, t.[date] AS [date], CAST(N'CR' AS NVARCHAR(2)) AS entry_type,
              CAST(t.amount AS DECIMAL(18,2)) AS amount,
              CASE WHEN t.from_loan IS NOT NULL THEN N'Loan Payment' ELSE N'Payment' END AS entry,
              COALESCE(t.from_loan, t.to_loan) AS loan_id,
+             p.${profileColumns.nameColumn} AS applicant_name,
              fa.full_name AS from_name, ta.full_name AS to_name
       FROM dbo.transaction_tb t
       LEFT JOIN dbo.executives fa ON fa.executive_id = t.from_ac
       LEFT JOIN dbo.executives ta ON ta.executive_id = t.to_ac
+      LEFT JOIN dbo.added_loans l ON l.loan_id = COALESCE(t.to_loan, t.from_loan)
+      LEFT JOIN dbo.profiles p ON p.profile_id = l.applicant
       WHERE t.to_ac = @account_id
       ORDER BY [date], transaction_id, entry_type;
     `);
@@ -1633,7 +1654,7 @@ app.get("/api/reports/accounts/:id/statement", async (req, res) => {
       const dr = row.entry_type === "DR" ? amount : 0;
       const cr = row.entry_type === "CR" ? amount : 0;
       balance += cr - dr;
-      const name = row.entry_type === "DR" ? row.to_name : row.from_name;
+      const name = row.applicant_name || (row.entry_type === "DR" ? row.to_name : row.from_name);
       return { date: row.date, transactionId: row.transaction_id, name: name || (row.loan_id ? "Loan" : ""),
         entry: row.entry, dr, cr, balance, loanId: row.loan_id || "" };
     });
@@ -1685,12 +1706,15 @@ app.get("/api/transactions", async (req, res) => {
         t.from_loan AS fromLoan,
         t.to_loan AS toLoan,
         t.amount,
+        t.loan_credit_amount AS loanCreditAmount,
         t.remark,
         fa.full_name AS fromName,
         ta.full_name AS toName
       FROM dbo.transaction_tb t
       LEFT JOIN dbo.executives fa ON fa.executive_id = t.from_ac
       LEFT JOIN dbo.executives ta ON ta.executive_id = t.to_ac
+      LEFT JOIN dbo.added_loans l ON l.loan_id = COALESCE(t.to_loan, t.from_loan)
+      LEFT JOIN dbo.profiles p ON p.profile_id = l.applicant
       ${filter}
       ORDER BY t.id DESC;
     `);
@@ -2413,7 +2437,7 @@ app.get("/api/profile-file/:profileId/:field", async (req, res) => {
     const profileId = String(req.params.profileId || "").trim();
     const field = String(req.params.field || "").trim();
     const dbFileType = normalizeProfileFileType(field);
-    const profileColumnMap = { selfImage: "self_image", aadhaarProof: "aadhaar_proof", panProof: "pan_proof" };
+    const profileColumnMap = { selfImage: "self_image", aadhaarProof: "aadhaar_proof", panProof: "pan_proof", otherDocument: "other_document" };
     const profileColumn = profileColumnMap[field] || null;
     if (!profileId || !dbFileType || !profileColumn) {
       return res.status(400).json({ error: "Invalid profile file request." });
