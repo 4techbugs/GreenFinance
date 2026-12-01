@@ -959,7 +959,17 @@ function profileFileImageAttributes(profileId, key, file) {
     : "";
 }
 
+function bindProfileProofDownloads() {
+  all("#modal [data-profile-download]").forEach(button => {
+    button.addEventListener("click", event => {
+      event.preventDefault();
+      downloadProfileProof(button.dataset.profileId, button.dataset.profileKey, Number(button.dataset.fileIndex || 0));
+    });
+  });
+}
+
 function hydrateProfileViewImages() {
+  bindProfileProofDownloads();
   all("#modal img[data-profile-file-url]").forEach(async image => {
     try {
       const response = await apiFetch(image.dataset.profileFileUrl);
@@ -974,7 +984,7 @@ function hydrateProfileViewImages() {
   });
 }
 
-function profileProofMarkup(profile, key, label) { const stored = profile[key]; if (!stored || (Array.isArray(stored) && !stored.length)) return `<div><label>${label}</label><b>Not uploaded</b></div>`; const files = Array.isArray(stored) ? stored : [stored]; if (key === "aadhaarProof") return `<div class="profile-document-field"><label>${label}</label><div class="profile-view-grid">${files.slice(0,2).map((file,index)=>{ const imageAttributes=isProfileImage(file)?profileFileImageAttributes(profile.id,key,file):""; const name=file&&typeof file==="object"?(file.name||`Image ${index+1}`):`Image ${index+1}`; const side=index===0?"Front Image":"Back Image"; return `<div><b>${side}: ${esc(name)}</b>${imageAttributes?`<img class="profile-proof-preview" ${imageAttributes} alt="Aadhaar ${side}">`:""}<button type="button" class="btn secondary proof-download" onclick="downloadProfileProof(${JSON.stringify(String(profile.id))}, &quot;${key}&quot;, ${index})">Download ${side}</button></div>`;}).join("")}</div></div>`; const file=files[0]; const imageAttributes=isProfileImage(file)?profileFileImageAttributes(profile.id,key,file):""; const name=typeof file==="object"?(file.name||label):label; return `<div class="profile-document-field"><label>${label}</label><b>${esc(name)}</b>${imageAttributes?`<img class="profile-proof-preview" ${imageAttributes} alt="${esc(label)}">`:""}<button type="button" class="btn secondary proof-download" onclick="downloadProfileProof(${JSON.stringify(String(profile.id))}, &quot;${key}&quot;, 0)">Download</button></div>`; }
+function profileProofMarkup(profile, key, label) { const stored = profile[key]; if (!stored || (Array.isArray(stored) && !stored.length)) return `<div><label>${label}</label><b>Not uploaded</b></div>`; const files = Array.isArray(stored) ? stored : [stored]; if (key === "aadhaarProof") return `<div class="profile-document-field"><label>${label}</label><div class="profile-view-grid">${files.slice(0,2).map((file,index)=>{ const imageAttributes=isProfileImage(file)?profileFileImageAttributes(profile.id,key,file):""; const name=file&&typeof file==="object"?(file.name||`Image ${index+1}`):`Image ${index+1}`; const side=index===0?"Front Image":"Back Image"; return `<div><b>${side}: ${esc(name)}</b>${imageAttributes?`<img class="profile-proof-preview" ${imageAttributes} alt="Aadhaar ${side}">`:""}<button type="button" class="btn secondary proof-download" data-profile-download="true" data-profile-id="${esc(profile.id)}" data-profile-key="${esc(key)}" data-file-index="${index}">Download ${side}</button></div>`;}).join("")}</div></div>`; const file=files[0]; const imageAttributes=isProfileImage(file)?profileFileImageAttributes(profile.id,key,file):""; const name=typeof file==="object"?(file.name||label):label; return `<div class="profile-document-field"><label>${label}</label><b>${esc(name)}</b>${imageAttributes?`<img class="profile-proof-preview" ${imageAttributes} alt="${esc(label)}">`:""}<button type="button" class="btn secondary proof-download" data-profile-download="true" data-profile-id="${esc(profile.id)}" data-profile-key="${esc(key)}" data-file-index="0">Download</button></div>`; }
 
 function profileViewSections(profile) {
   const contacts = normalizeProfileContacts(profile.otherContacts ?? profile.other_contacts ?? []);
@@ -986,7 +996,7 @@ function profileViewSections(profile) {
     ${hasDocuments ? `<div class="profile-view-section"><h3>Uploaded Documents</h3><div class="profile-view-grid">
       ${profileProofMarkup(profile, "aadhaarProof", "Aadhaar Proof")}
       ${profileProofMarkup(profile, "panProof", "PAN Proof")}${profileProofMarkup(profile, "otherDocument", "Other Document")}
-      <div class="profile-self-image-field"><label>Self Image</label>${selfImageAttributes ? `<img class="profile-self-image" ${selfImageAttributes} alt="${esc(profile.name || "Profile")} Self Image">` : `<b>Not uploaded</b>`}${profile.selfImage ? `<button type="button" class="btn secondary proof-download" onclick="downloadProfileProof(${JSON.stringify(String(profile.id))}, &quot;selfImage&quot;, 0)">Download Self Image</button>` : ""}</div>
+      <div class="profile-self-image-field"><label>Self Image</label>${selfImageAttributes ? `<img class="profile-self-image" ${selfImageAttributes} alt="${esc(profile.name || "Profile")} Self Image">` : `<b>Not uploaded</b>`}${profile.selfImage ? `<button type="button" class="btn secondary proof-download" data-profile-download="true" data-profile-id="${esc(profile.id)}" data-profile-key="selfImage" data-file-index="0">Download Self Image</button>` : ""}</div>
     </div></div>` : ""}
     <div class="profile-view-section"><h3>Other Contact (${contacts.length})</h3>${contactMarkup || '<div class="empty-contact">No other contacts added.</div>'}</div>`;
 }
@@ -2026,11 +2036,37 @@ function addLoanPersonCard(role, p) {
       <span><b>Address</b>${esc(person.address||'—')}</span>
       <span><b>Work</b>${esc(person.work||'—')}</span>
     </div>
-    <button type="button" class="btn secondary loan-view-btn" onclick="viewLoanPerson('${role}')">View</button>
+    <div class="loan-person-actions"><button type="button" class="btn secondary loan-view-btn" onclick="viewLoanPerson('${role}')">View</button><button type="button" class="btn secondary loan-change-btn" onclick="selectLoanPerson('${role}')">Change</button></div>
   </div>`;
 }
 
-function addLoanForm(id="", referenceLoanId="") {
+function captureAddLoanDraft() {
+  const form = $("#addLoanForm");
+  if (!form) return;
+  const fd = new FormData(form);
+  const executiveSelect = form.elements.namedItem("executive");
+  const executiveOption = executiveSelect?.options[executiveSelect.selectedIndex];
+  window.__newLoanDraft = {
+    ...(window.__newLoanDraft || {}),
+    prefixLoanId: fd.get("prefixLoan") || "",
+    loanType: String(fd.get("loanType") || ""),
+    loanAmount: Number(fd.get("loanAmount") || 0),
+    fileCharge: Number(fd.get("fileCharge") || 0),
+    repayAmount: Number(fd.get("repayAmount") || 0),
+    penaltyFee: Number(fd.get("penaltyFee") || 0),
+    tenure: Number(fd.get("tenure") || 0),
+    emi: Number(fd.get("emi") || 0),
+    remarks: String(fd.get("remarks") || ""),
+    startDate: fd.get("startDate") || "",
+    endDate: fd.get("endDate") || "",
+    executive: fd.get("executive") || "",
+    assignedExecutiveId: Number(executiveOption?.dataset?.executiveId || 0) || null,
+    executive2Id: fd.get("executive2Id") || "",
+    executive3Id: fd.get("executive3Id") || ""
+  };
+  window.__referenceRemark = String(fd.get("referenceRemark") || "").trim();
+}
+function addLoanForm(id="", referenceLoanId="", preserveDraft=false) {
   window.__editingLoanId=id||"";
   if (referenceLoanId) window.__referenceLoanId=referenceLoanId;
   else if (!id) window.__referenceLoanId="";
@@ -2038,7 +2074,7 @@ function addLoanForm(id="", referenceLoanId="") {
   const source=window.__referenceLoanId && !id ? loans.find(x=>String(x.id)===String(window.__referenceLoanId)) : null;
   if(id&&!old)return;
   const prefix=get(K.p), activeEx=get(K.e).filter(e=>String(e.status || 'Active').toLowerCase()==='active' && String(e.role || 'Executive').trim().toUpperCase()==='EXECUTIVE');
-  const data=old||window.__newLoanDraft|| (source ? {
+  const data=(preserveDraft && window.__newLoanDraft) || old || window.__newLoanDraft || (source ? {
     applicant:source.applicant, guarantor1:source.guarantor1, guarantor2:source.guarantor2,
     loanType:"",loanAmount:"",fileCharge:0,repayAmount:"",penaltyFee:0,tenure:"",emi:"",startDate:"",endDate:"",executive:getSession()?.name||""
   } : {applicant:null,guarantor1:null,guarantor2:null,loanType:"",loanAmount:"",fileCharge:0,repayAmount:"",penaltyFee:0,tenure:"",emi:"",startDate:"",endDate:"",executive:""});
@@ -2135,12 +2171,12 @@ function newLoanFromInactive(id){
   addLoanForm('', String(source.id));
 }
 
-function selectLoanPerson(role){
+function selectLoanPerson(role){captureAddLoanDraft();
   modal(`<div class="mhead"><div><div class="ey">Profile List</div><h2>Search ${role==='applicant'?'Applicant':role==='guarantor1'?'Guarantor 1':'Guarantor 2'}</h2></div><button class="close">×</button></div><div class="profile-search-popup"><p>Enter Aadhaar Number or PAN Number (any one is enough).</p><div class="field"><label>Aadhaar No. / PAN No.</label><input id="loanProfileQuery" placeholder="Enter Aadhaar or PAN"></div><button type="button" class="btn primary" id="searchLoanProfile">Search</button><div id="loanProfileResult"></div></div>`);
   $('#searchLoanProfile').onclick=()=>{const p=profileMatch($('#loanProfileQuery').value);const out=$('#loanProfileResult');if(!p){out.innerHTML='<div class="loan-no-result">No matching profile found in Profile List.</div>';return;}out.innerHTML=`<div class="loan-found-profile"><div><b>${esc(p.name)}</b><span>${esc(p.phone)}</span></div><div><label>Address</label>${esc(p.address||'—')}</div><div><label>Work</label>${esc(p.work||'—')}</div><button type="button" class="btn primary" id="useLoanProfile">Use This Profile</button></div>`;$('#useLoanProfile').onclick=()=>{window.__loanPersonSelection={role,profile:profileSummary(p)};close();const modalEl=document.getElementById('modal');setTimeout(()=>{},0);reopenAddLoanWithSelection();};};
 }
-function reopenAddLoanWithSelection(){const sel=window.__loanPersonSelection;if(!sel)return; const current=get(K.loans).find(x=>String(x.id)===String(window.__editingLoanId))||null; const data=current?{...current}:window.__newLoanDraft||{applicant:null,guarantor1:null,guarantor2:null,loanType:'',loanAmount:'',repayAmount:'',tenure:'',emi:'',startDate:'',endDate:'',executive:''}; data[sel.role]=sel.profile; window.__newLoanDraft=data; const edit=window.__editingLoanId||''; const reference=window.__referenceLoanId||''; window.__loanPersonSelection=null; addLoanForm(edit,reference);}
-function viewLoanPerson(role){const id=window.__activeAddLoanId;const loan=get(K.loans).find(x=>String(x.id)===String(id));const p=loan?.[role]||window.__newLoanDraft?.[role];if(p)viewProfileObject(p,role==='applicant'?'Applicant Details':role==='guarantor1'?'Guarantor 1 Details':'Guarantor 2 Details');}
+function reopenAddLoanWithSelection(){const sel=window.__loanPersonSelection;if(!sel)return; const current=get(K.loans).find(x=>String(x.id)===String(window.__editingLoanId))||null; const data=window.__newLoanDraft||(current?{...current}:{applicant:null,guarantor1:null,guarantor2:null,loanType:"",loanAmount:"",fileCharge:0,repayAmount:"",tenure:"",emi:"",startDate:"",endDate:"",executive:""}); data[sel.role]=sel.profile; window.__newLoanDraft=data; const edit=window.__editingLoanId||""; const reference=window.__referenceLoanId||""; window.__loanPersonSelection=null; addLoanForm(edit,reference,true);}
+function viewLoanPerson(role){const id=window.__activeAddLoanId;const loan=get(K.loans).find(x=>String(x.id)===String(id));const p=window.__newLoanDraft?.[role]||loan?.[role];if(p)viewProfileObject(p,role==='applicant'?'Applicant Details':role==='guarantor1'?'Guarantor 1 Details':'Guarantor 2 Details');}
 function viewProfileObject(x,title){modal(`<div class="mhead"><div><div class="ey">Profile List</div><h2>${title}</h2></div><button class="close">×</button></div><div class="profile-view"><div class="profile-view-section"><h3>Personal Details</h3><div class="profile-view-grid">${[['Name',x.name],['Age',x.age],['Contact Number',x.phone],['Email',x.email],['Address',x.address],['Work',x.work],['Work Place',x.workPlace],['Office Contact Number',x.officePhone],['Aadhaar No.',x.aadhaar],['PAN No.',x.pan]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1]||'—')}</b></div>`).join('')}</div></div>${profileViewSections(x)}</div><div class="foot"><button class="btn secondary close">Close</button></div>`);hydrateProfileViewImages();}
 function loanExecutiveNames(loan = {}) {
   const executives = get(K.e) || [];

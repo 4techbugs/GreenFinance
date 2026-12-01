@@ -559,3 +559,5 @@ nav a:focus-visible{outline:2px solid #a6c5ff;outline-offset:2px}
 @media(max-width:640px){.statement-date-filters label,.statement-date-filters input,.statement-date-filters select{width:100%}.statement-date-filters button{flex:1}}
 
 .sortable-header{cursor:pointer;user-select:none}.sortable-header:hover{color:#2454d8}
+
+.loan-person-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.loan-change-btn{padding:7px 12px!important;font-size:11px!important}
