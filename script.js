@@ -575,7 +575,7 @@ function person(p, x, g = false) { return [["Full Name", "name"], ["Age", "age"]
 
 function formFields(x = {}, g = {}, id) {
   let exs = get(K.e).filter(e => String(e.status || 'Active').toLowerCase() === 'active' && !['NRE', 'FAMILY'].includes(String(e.role || '').trim().toUpperCase())).map(e => `<option ${e.name === x.executive ? "selected" : ""}>${esc(e.name)}</option>`).join("");
-  return `<form id="customerForm" class="form"><div class="grid"><div class="title">Loan Details</div>${field("Loan ID", "loanId", x.loanId || "")}${field("Customer Name", "name", x.name || "")}${sel("Loan Type", "loanType", types, x.loanType)}${num("Loan Amount", "amount", x.amount)}${num("Repay Amount", "repay", x.repay)}${num("Tenure (Days)", "tenure", x.tenure)}${num("EMI", "emi", x.emi)}${field("Loan Approval Date", "approval", x.approval || "", "date")}${field("First EMI Date", "firstEmi", x.firstEmi || "", "date")}${field("Last EMI Date", "lastEmi", x.lastEmi || "", "date")}${sel("Loan Status", "status", ["Active", "Inactive", "Merged"], x.status)}<div class="field"><label>Assigned Executive</label><select name="executive"><option>Select Executive</option>${exs}</select></div>${field("Remarks", "remarks", x.remarks || "", "text", true)}<div class="title">Customer Details</div>${person("customer", x)}<div class="title">Guarantor Details</div>${person("guarantor", g, true)}</div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Save Customer</button></div></form>`;
+  return `<form id="customerForm" class="form"><div class="grid"><div class="title">Loan Details</div>${field("Loan ID", "loanId", x.loanId || "")}${field("Customer Name", "name", x.name || "")}${sel("Loan Type", "loanType", types, x.loanType)}${num("Given Amount", "amount", x.amount)}${num("Repay Amount", "repay", x.repay)}${num("Tenure (Days)", "tenure", x.tenure)}${num("EMI", "emi", x.emi)}${field("Loan Approval Date", "approval", x.approval || "", "date")}${field("First EMI Date", "firstEmi", x.firstEmi || "", "date")}${field("Last EMI Date", "lastEmi", x.lastEmi || "", "date")}${sel("Loan Status", "status", ["Active", "Inactive", "Merged"], x.status)}<div class="field"><label>Assigned Executive</label><select name="executive"><option>Select Executive</option>${exs}</select></div>${field("Remarks", "remarks", x.remarks || "", "text", true)}<div class="title">Customer Details</div>${person("customer", x)}<div class="title">Guarantor Details</div>${person("guarantor", g, true)}</div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Save Customer</button></div></form>`;
 }
 
 
@@ -613,15 +613,17 @@ function profileDrawer(id="") {
           ${profileField("Name","name",x.name||"")}
           ${profileField("Age","age",x.age||"","number",true,'min="18" max="120"')}
           ${profileField("Contact Number","phone",x.phone||"","tel",true,'inputmode="numeric" maxlength="10"')}
-          ${profileField("Email","email",x.email||"","email")}
+          ${profileField("Email","email",x.email||"","email",false)}
           ${profileField("Address","address",x.address||"","text",true)}
+          <div class="field"><label>Payer Location</label><select name="payerLocation"><option value="">Select Location</option><option ${x.payerLocation==="Home"?"selected":""}>Home</option><option ${x.payerLocation==="Shop"?"selected":""}>Shop</option></select></div>
+
           ${profileField("Work","work",x.work||"","text",false)}
           ${profileField("Work Place","workPlace",x.workPlace||"","text",false)}
           ${profileField("Office Contact Number","officePhone",x.officePhone||"","tel",false,'inputmode="numeric" maxlength="10"')}
           ${profileField("Aadhaar No.","aadhaar",x.aadhaar||"","text",true,'inputmode="numeric" maxlength="12"')}
-          ${profileField("PAN No.","pan",x.pan||"","text",true,'maxlength="10" style="text-transform:uppercase"')}
-          <div class="field"><label>Aadhaar Proof</label><input type="file" name="aadhaarProof" accept="image/*,.doc,.docx,.pdf"><small class="file-help">Image, DOC/DOCX or PDF • Maximum 1 MB${x.aadhaarProof ? ` • Existing: ${proofLabel(x.aadhaarProof)}` : ""}</small></div>
-          <div class="field"><label>PAN Proof</label><input type="file" name="panProof" accept="image/*,.doc,.docx,.pdf"><small class="file-help">Image, DOC/DOCX or PDF • Maximum 1 MB${x.panProof ? ` • Existing: ${proofLabel(x.panProof)}` : ""}</small></div>
+          ${profileField("PAN No.","pan",x.pan||"","text",false,'maxlength="10" style="text-transform:uppercase"')}
+          <div class="field"><label>Aadhaar Proof (Front and Back)</label><input type="file" name="aadhaarProof" accept="image/*,.doc,.docx,.pdf" multiple><small class="file-help">Image, DOC/DOCX or PDF • Maximum 1 MB${x.aadhaarProof ? ` • Existing: ${proofLabel(x.aadhaarProof)}` : ""}</small></div>
+          <div class="field"><label>Other Document</label><input type="file" name="otherDocument" accept="image/*,.doc,.docx,.pdf"><small class="file-help">Optional � Maximum 1 MB</small></div><div class="field"><label>PAN Proof (Optional)</label><input type="file" name="panProof" accept="image/*,.doc,.docx,.pdf"><small class="file-help">Image, DOC/DOCX or PDF • Maximum 1 MB${x.panProof ? ` • Existing: ${proofLabel(x.panProof)}` : ""}</small></div>
           <div class="field"><label>Self Image</label><input type="file" name="selfImage" accept="image/*">${x.selfImage?.dataUrl ? `<img id="profileSelfImagePreview" class="profile-self-image edit-self-image" src="${esc(x.selfImage.dataUrl)}" alt="Existing Self Image">` : `<div id="profileSelfImagePreview" class="profile-image-empty">No image uploaded</div>`}<small class="file-help">Image only • Maximum 1 MB • Stored in SQL Server${x.selfImage ? ` • Existing image: ${esc(x.selfImage.name||"uploaded")}` : ""}</small></div>
         </div>
       </div>
@@ -816,9 +818,12 @@ function bindProfileDrawer(id, initialCount) {
     const aadhaarProofFile = fd.get("aadhaarProof");
     const panProofFile = fd.get("panProof");
     const selfImageFile = fd.get("selfImage");
-    const newAadhaarProof = hasSelectedFile(aadhaarProofFile);
+    const aadhaarProofFiles = [...fd.getAll("aadhaarProof")].filter(hasSelectedFile);
+    if (aadhaarProofFiles.length > 2) return toast("Select at most two Aadhaar proof images (front and back).");
+    const newAadhaarProof = aadhaarProofFiles.length > 0;
     const newPanProof = hasSelectedFile(panProofFile);
     const newSelfImage = hasSelectedFile(selfImageFile);
+    const otherDocumentFile = fd.get("otherDocument");
 
     const name = String(fd.get("name")||"").trim();
     if (!name) return toast("Name is mandatory!");
@@ -826,13 +831,13 @@ function bindProfileDrawer(id, initialCount) {
     if (!phone) return toast("Contact Number is mandatory!");
     if (!address) return toast("Address is mandatory!");
     if (!aadhaar) return toast("Aadhaar Number is mandatory!");
-    if (!pan) return toast("PAN Number is mandatory!");
+    
     if (!validatePhone(phone)) return toast("Enter a valid 10-digit Contact Number!");
     if (officePhone && !validatePhone(officePhone)) return toast("Enter a valid 10-digit Office Contact Number!");
     if (!validateEmail(email)) return toast("Enter a valid Email address!");
     if (!validateAadhaar(aadhaar)) return toast("Aadhaar Number must be exactly 12 digits!");
-    if (!validatePAN(pan)) return toast("PAN Number is invalid. Use format ABCDE1234F.");
-    if (!validateUpload(aadhaarProofFile, "Aadhaar Proof") || !validateUpload(panProofFile, "PAN Proof") || !validateUpload(selfImageFile, "Self Image", true)) return;
+    if (pan && !validatePAN(pan)) return toast("PAN Number is invalid. Use format ABCDE1234F.");
+    if (aadhaarProofFiles.some(file => !validateUpload(file, "Aadhaar Proof")) || !validateUpload(panProofFile, "PAN Proof") || !validateUpload(otherDocumentFile, "Other Document") || !validateUpload(selfImageFile, "Self Image", true)) return;
 
     const otherContacts = [];
     for (const row of rows) {
@@ -871,8 +876,10 @@ function bindProfileDrawer(id, initialCount) {
         officePhone,
         aadhaar,
         pan,
-        aadhaarProof: newAadhaarProof ? await fileMetaWithData(aadhaarProofFile, null) : (old?.aadhaarProof || null),
+        aadhaarProof: newAadhaarProof ? await Promise.all(aadhaarProofFiles.map(file => fileMetaWithData(file, null))) : (old?.aadhaarProof || null),
         panProof: newPanProof ? await fileMetaWithData(panProofFile, null) : (old?.panProof || null),
+        payerLocation: String(fd.get("payerLocation")||""),
+        otherDocument: hasSelectedFile(otherDocumentFile) ? await fileMetaWithData(otherDocumentFile, null) : (old?.otherDocument || null),
         selfImage: newSelfImage ? await fileMetaWithData(selfImageFile, null) : (old?.selfImage || null),
         otherContacts
       };
@@ -1160,7 +1167,7 @@ async function openAccountStatement(accountId) {
     const rows = (payload.entries || []).map(entry => {
       balance = Number(entry.balance || 0);
       return `<tr><td>${reportDate(entry.date)}</td><td>${esc(entry.name || "—")}</td><td>${esc(entry.entry || "Payment")}</td><td class="amount-negative">${entry.dr ? reportMoney(entry.dr) : "—"}</td><td class="amount-positive">${entry.cr ? reportMoney(entry.cr) : "—"}</td><td><b>${reportMoney(balance)}</b></td></tr>`;
-    }).join("");
+    }).reverse().join("");
     const openingDate = payload.openingDate ? `<span>Opening date: <b>${reportDate(payload.openingDate)}</b></span>` : "";
     root.innerHTML = `<div class="report-page-shell">${head("Reports", "Account Statement", `<button class="btn secondary" onclick="loadReportAccounts()">← All Accounts</button>`)}<div class="report-account-shell"><div class="report-summary-grid"><div class="report-summary-card"><label>Account</label><strong>${esc(account.name || "—")}</strong><small>${esc(account.role || "Executive")} · ID ${esc(account.id)}</small></div><div class="report-summary-card"><label>Opening Balance</label><strong>${reportMoney(payload.openingBalance)}</strong><small>${openingDate || "Opening balance"}</small></div><div class="report-summary-card"><label>Closing Balance</label><strong>${reportMoney(payload.closingBalance)}</strong><small>Opening + CR − DR</small></div></div><div class="report-table-wrap">${tableCard("Statement", ["Date", "Name", "Entry", "DR (Debit)", "CR (Credit)", "Balance"], rows || `<tr><td colspan="6" class="empty-table">No transactions found for this account.</td></tr>`, "accountStatementTable")}</div></div></div>`;
     bind();
@@ -1257,6 +1264,35 @@ async function newTransactionForm() {
   }
 }
 
+async function refreshTodayDue() {
+  const totalEl = document.getElementById("todayDueTotal");
+  const countEl = document.getElementById("todayDueCount");
+  if (!totalEl || !countEl) return;
+  try {
+    const response = await apiFetch("/api/payments/due-today");
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || "Unable to load today's collection.");
+    window.__todayDueItems = Array.isArray(payload.data) ? payload.data : [];
+    const total = window.__todayDueItems.reduce((sum, item) => sum + Number(item.amountDue || 0), 0);
+    totalEl.textContent = money(total);
+    countEl.textContent = `${window.__todayDueItems.length} customer${window.__todayDueItems.length === 1 ? "" : "s"} due today`;
+  } catch (error) {
+    countEl.textContent = "Unable to load today's dues";
+    console.error(error);
+  }
+}
+
+function showTodayDueList() {
+  const items = window.__todayDueItems || [];
+  const rows = items.map(item => `<tr><td>${esc(item.dueDate || "Today")}</td><td>${esc(item.loanId)}</td><td><b>${esc(item.customerName)}</b></td><td><b>${money(item.amountDue)}</b></td><td><button class="btn primary" onclick="openTodayDuePayment('${esc(String(item.loanId))}')">Receive Payment</button></td></tr>`).join("");
+  modal(`<div class="mhead"><div><div class="ey">Today's Collection</div><h2>Customers Due Today</h2></div><button class="close">x</button></div>${rows ? `<div class="table"><table><thead><tr><th>Due Date</th><th>Loan ID</th><th>Customer</th><th>Amount Due</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-state" style="padding:24px">No payments are due today.</div>`}<div class="foot"><button class="btn secondary close">Close</button></div>`);
+}
+
+function openTodayDuePayment(loanId) {
+  window.__returnToDashboardAfterPayment = true;
+  close();
+  openPayment(loanId);
+}
 function render(p = "dashboard", fromHistory = false) {
   const session = getSession();
   if (!session) return showLoginScreen();
@@ -1322,7 +1358,7 @@ function render(p = "dashboard", fromHistory = false) {
       const applicant = resolveProfileObject(loan.applicant);
       const executives = loanExecutiveNames(loan) || loan.executive || "—";
       return `<div class="dashboard-loan-row">
-        <div><b>${esc(applicant?.name || "—")}</b><small>Loan ${esc(loan.id)}</small></div>
+        <div><b>${esc(loan.id)} � ${esc(applicant?.name || "—")}</b><small>${esc(loan.savedAt ? new Date(loan.savedAt).toLocaleDateString("en-IN") : "")}</small></div>
         <div><b>${money(loan.loanAmount)}</b><small>${esc(loan.tenure || 0)} days</small></div>
         <div><b>${esc(executives)}</b><small>${esc(loan.status || "Active")}</small></div>
         <button class="btn secondary" onclick="viewAddLoan('${esc(String(loan.id))}')">View</button>
@@ -1336,11 +1372,11 @@ function render(p = "dashboard", fromHistory = false) {
     h = head("Dashboard", "Loan Management") +
       `<div class="welcome card"><div><div class="ey">${greeting}</div><h2>Loan Operations Overview</h2><p>Track loan creation, repayments, assignments, and cash handovers.</p></div><div class="dash-date">${new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}</div></div>
        <div class="stats dashboard-stats">
-         <div class="card stat"><span>Total Customers</span><strong>${c.length}</strong><small>Customer records</small></div>
-         <div class="card stat"><span>Active Loans</span><strong>${activeLoans.length}</strong><small>Loans currently in repayment</small></div>
+         <div class="card stat due-collection-card" onclick="showTodayDueList()" style="cursor:pointer"><span>Today's Collection</span><strong id="todayDueTotal">0</strong><small id="todayDueCount">Loading today's dues...</small></div>
+         <div class="card stat" onclick="render('addloan')" style="cursor:pointer"><span>Active Loans</span><strong>${activeLoans.length}</strong><small>Loans currently in repayment</small></div>
          <div class="card stat"><span>Active Loan Value</span><strong>${money(activeLoanValue)}</strong><small>Principal issued</small></div>
          <div class="card stat"><span>Scheduled Repayment</span><strong>${money(scheduledRepayment)}</strong><small>Repay amount for active loans</small></div>
-         <div class="card stat"><span>Closed / Inactive</span><strong>${closedLoans.length}</strong><small>Completed or inactive loans</small></div>
+         <div class="card stat" onclick="render('closeinactive')" style="cursor:pointer"><span>Closed / Inactive</span><strong>${closedLoans.length}</strong><small>Completed or inactive loans</small></div>
          <div class="card stat"><span>Total Collected</span><strong>${money(totalCollected)}</strong><small>${isAdminUser() ? "Across all executives" : "Collected by you"}</small></div>
          <div class="card stat"><span>Received by Admin</span><strong>${money(totalSubmitted)}</strong><small>Cash handed over${isAdminUser() ? "" : " by you"}</small></div>
          <div class="card stat"><span>Cash In Hand</span><strong>${money(inHandCash)}</strong><small>${isAdminUser() ? "Pending executive handover" : "Pending your handover"}</small></div>
@@ -1388,7 +1424,7 @@ function render(p = "dashboard", fromHistory = false) {
   if (p === "prefix") {
     let d = get(K.p);
     h = head("Prefix Loan", "Loan Configuration", `<button class="btn primary top-add-btn" onclick="customizedLoanForm()">＋ Add Loan</button>`) +
-      tableCard("Loan List", ["ID", "Loan Type", "Loan Amount", "Repay Amount", "EMI", "Tenure", "Action"], d.map(x => `<tr><td>${x.id}</td><td>${esc(x.type)}</td><td>${money(x.amount)}</td><td>${money(x.repay)}</td><td>${money(x.emi)}</td><td>${x.tenure} Days</td><td><button class="btn secondary" onclick="prefixForm('${x.id}')">Edit</button> <button class="btn danger" onclick="deletePrefixLoan('${x.id}')">Delete</button></td></tr>`).join(""), "pt");
+      tableCard("Loan List", ["ID", "Loan Type", "Given Amount", "Repay Amount", "EMI", "Tenure", "Action"], d.map(x => `<tr><td>${x.id}</td><td>${esc(x.type)}</td><td>${money(x.amount)}</td><td>${money(x.repay)}</td><td>${money(x.emi)}</td><td>${x.tenure} Days</td><td><button class="btn secondary" onclick="prefixForm('${x.id}')">Edit</button> <button class="btn danger" onclick="deletePrefixLoan('${x.id}')">Delete</button></td></tr>`).join(""), "pt");
   }
 
   if (p === "customers") {
@@ -1407,12 +1443,12 @@ function render(p = "dashboard", fromHistory = false) {
 
   if (p === "applications") {
     let d = get(K.a);
-    h = head("Loan Application", "Applications") + tableCard("All Applications", ["Customer Name", "Executive Name", "Loan Amount", "Status", "Action"], d.map(x => `<tr><td><b>${x.customer}</b></td><td>${x.executive}</td><td>${money(x.amount)}</td><td>${badge(x.status)}</td><td><button class="btn secondary" onclick="viewApp('${x.id}')">View</button> <button class="btn success" onclick="approve('${x.id}')">Approve</button> <button class="btn danger" onclick="reject('${x.id}')">Reject</button></td></tr>`).join(""), "at");
+    h = head("Loan Application", "Applications") + tableCard("All Applications", ["Customer Name", "Executive Name", "Given Amount", "Status", "Action"], d.map(x => `<tr><td><b>${x.customer}</b></td><td>${x.executive}</td><td>${money(x.amount)}</td><td>${badge(x.status)}</td><td><button class="btn secondary" onclick="viewApp('${x.id}')">View</button> <button class="btn success" onclick="approve('${x.id}')">Approve</button> <button class="btn danger" onclick="reject('${x.id}')">Reject</button></td></tr>`).join(""), "at");
   }
 
   if (p === "rejected") {
     let d = get(K.r);
-    h = head("Reject Loan", "Rejected Applications") + tableCard("Rejected Loan List", ["Customer Name", "Executive Name", "Loan Amount", "Status", "Action"], d.map(x => `<tr><td>${x.customer}</td><td>${x.executive}</td><td>${money(x.amount)}</td><td>${badge("Rejected")}</td><td><button class="btn secondary" onclick="viewApp('${x.id}',true)">View</button> <button class="btn success" onclick="approveRejected('${x.id}')">Approve</button></td></tr>`).join(""), "rt");
+    h = head("Reject Loan", "Rejected Applications") + tableCard("Rejected Loan List", ["Customer Name", "Executive Name", "Given Amount", "Status", "Action"], d.map(x => `<tr><td>${x.customer}</td><td>${x.executive}</td><td>${money(x.amount)}</td><td>${badge("Rejected")}</td><td><button class="btn secondary" onclick="viewApp('${x.id}',true)">View</button> <button class="btn success" onclick="approveRejected('${x.id}')">Approve</button></td></tr>`).join(""), "rt");
   }
 
 
@@ -1441,35 +1477,35 @@ function render(p = "dashboard", fromHistory = false) {
 
   if (p === "addloan") {
     const session = getSession();
-    let d = get(K.loans).filter(x => String(x.status || "Active") === "Active");
+    let d = get(K.loans).filter(x => String(x.status || "Active") === "Active").sort((a,b)=>(Date.parse(b.savedAt||"")||0)-(Date.parse(a.savedAt||"")||0));
     if (isExecutiveUser()) d = d.filter(x => Number(x.assignedExecutiveId) === Number(session.id) || Number(x.executive2Id) === Number(session.id) || Number(x.executive3Id) === Number(session.id) || String(x.executive || "").trim().toLowerCase() === String(session.name || "").trim().toLowerCase());
     const loanRows = (d || []).map(x => {
       const applicant = resolveProfileObject(x.applicant);
       const actions = isAdminUser()
         ? `<button class="btn payment-action" onclick="openPayment('${esc(String(x.id))}')">Payment</button> <button class="btn secondary" onclick="viewAddLoan('${esc(String(x.id))}')">View</button> <button class="btn danger" onclick="deleteAddLoan('${esc(String(x.id))}')">Delete</button>`
         : `<button class="btn payment-action" onclick="openPayment('${esc(String(x.id))}')">Payment</button> <button class="btn secondary" onclick="viewAddLoan('${esc(String(x.id))}')">View</button>`;
-      return `<tr><td>${esc(x.id)}</td><td><b>${esc(applicant?.name || "—")}</b></td><td>${money(x.loanAmount)}</td><td>${esc(x.tenure)} Days</td><td>${esc(x.executive)}</td><td>${actions}</td></tr>`;
+      return `<tr><td>${esc(x.id)}</td><td><b>${esc(applicant?.name || "—")}</b></td><td>${money(x.repayAmount)}</td><td>${esc(x.tenure)} Days</td><td>${esc(x.executive)}</td><td>${actions}</td></tr>`;
     }).join("");
     const title = isExecutiveUser() ? "My Assigned Loans" : "Add Loan";
     h = head(title, isExecutiveUser() ? "Assigned Customer Loans" : "Loan Creation", isAdminUser() ? `<button class="btn primary top-add-btn" onclick="addLoanForm()">＋ New Loan</button>` : "") +
-      tableCard("Active Loan List", ["Loan ID", "Applicant", "Loan Amount", "Tenure", "Executive", "Action"], loanRows, "alt");
+      tableCard("Active Loan List", ["Loan ID", "Applicant", "Repay Amount", "Tenure", "Executive", "Action"], loanRows, "alt");
   }
 
   if (p === "closeinactive") {
     if (!isAdminUser()) return render("addloan");
-    let d = get(K.loans).filter(x => ["Closed", "Inactive"].includes(String(x.status || "")));
+    let d = get(K.loans).filter(x => ["Closed", "Inactive"].includes(String(x.status || ""))).sort((a,b)=>(Date.parse(b.savedAt||"")||0)-(Date.parse(a.savedAt||"")||0));
     const loanRows = (d || []).map(x => {
       const applicant = resolveProfileObject(x.applicant);
       const status = String(x.status || "Inactive");
       return `<tr><td>${esc(x.id)}</td><td><b>${esc(applicant?.name || "—")}</b></td><td>${money(x.loanAmount)}</td><td>${money(x.repayAmount)}</td><td>${esc(x.executive)}</td><td>${badge(status)}</td><td><button class="btn primary" onclick="newLoanFromInactive('${esc(String(x.id))}')">New Loan</button> <button class="btn secondary" onclick="viewAddLoan('${esc(String(x.id))}')">View</button></td></tr>`;
     }).join("");
     h = head("Close & Inactive", "Closed / Inactive Loans") +
-      tableCard("Closed & Inactive Loan List", ["Loan ID", "Applicant", "Loan Amount", "Repay Amount", "Executive", "Status", "Action"], loanRows, "cilt");
+      tableCard("Closed & Inactive Loan List", ["Loan ID", "Applicant", "Given Amount", "Repay Amount", "Executive", "Status", "Action"], loanRows, "cilt");
   }
 
   if (p === "merged") {
     let d = get(K.m);
-    h = head("Merged", "Loan Management", `<button class="btn primary" onclick="mergeForm()">＋ Add</button>`) + tableCard("Merged Loan List", ["Old Loan ID", "Customer Name", "Loan Amount", "Balance", "New Loan Amount", "Executive", "Action"], d.map(x => `<tr><td>${x.oldLoanId}</td><td>${x.customer}</td><td>${money(x.loanAmount)}</td><td>${money(x.balance)}</td><td>${money(x.newLoanAmount)}</td><td>${x.executive}</td><td><button class="btn secondary" onclick="viewMerged('${x.id}')">View</button> <button class="btn secondary" onclick="mergeForm('${x.id}')">Edit</button> <button class="btn danger" onclick="del(K.m,'${x.id}','merged')">Delete</button></td></tr>`).join(""), "mt");
+    h = head("Merged", "Loan Management", `<button class="btn primary" onclick="mergeForm()">＋ Add</button>`) + tableCard("Merged Loan List", ["Old Loan ID", "Customer Name", "Given Amount", "Balance", "New Given Amount", "Executive", "Action"], d.map(x => `<tr><td>${x.oldLoanId}</td><td>${x.customer}</td><td>${money(x.loanAmount)}</td><td>${money(x.balance)}</td><td>${money(x.newLoanAmount)}</td><td>${x.executive}</td><td><button class="btn secondary" onclick="viewMerged('${x.id}')">View</button> <button class="btn secondary" onclick="mergeForm('${x.id}')">Edit</button> <button class="btn danger" onclick="del(K.m,'${x.id}','merged')">Delete</button></td></tr>`).join(""), "mt");
   }
 
   if (p === "reports") {
@@ -1480,15 +1516,29 @@ function render(p = "dashboard", fromHistory = false) {
   $("#app").innerHTML = `<div class="content">${h}</div>`;
   bind();
   applyCurrentPageSearch();
+  if (p === "dashboard") refreshTodayDue();
 }
 
 // Bind Events & Actions
+function installColumnFilters() {
+  all("#app table").forEach(table => {
+    const headers = [...table.querySelectorAll("thead th")];
+    headers.forEach((th, column) => {
+      if (th.querySelector(".column-filter")) return;
+      const input = document.createElement("input");
+      input.type = "search";
+      input.className = "column-filter";
+      input.placeholder = "Filter";
+      input.setAttribute("aria-label", `Filter ${th.textContent.trim()}`);
+      input.addEventListener("input", applyCurrentPageSearch);
+      th.appendChild(input);
+    });
+  });
+}
 function bind() {
   applyResponsiveTableCards();
-  all(".find").forEach(i => i.oninput = () => {
-    let q = i.value.toLowerCase();
-    all("#" + i.dataset.table + " tbody tr").forEach(r => r.style.display = r.innerText.toLowerCase().includes(q) ? "" : "none");
-  });
+  installColumnFilters();
+  all(".find").forEach(i => i.oninput = applyCurrentPageSearch);
   all(".close").forEach(x => x.onclick = close);
 }
 
@@ -1781,7 +1831,7 @@ function customerForm(id) {
 
 function viewCustomer(id) { let x = get(K.c).find(v => v.id === id); viewCommon(x, "Customer Loan Details"); }
 function personCard(title, x, g = false) { return `<div class="person"><h3>${title}</h3><div class="personbody">${[["Full Name", x.name], ["Age", x.age], ["Phone Number", x.phone], ["Email", x.email], ["Aadhaar Number", x.aadhaar], ["PAN Number", x.pan], ["Address", x.address], ["Occupation", x.occupation], ...(g ? [["Relationship", x.relationship]] : [])].map(a => `<div><label>${a[0]}</label><div>${esc(a[1] || "—")}</div></div>`).join("")}</div></div>`; }
-function viewCommon(x, title) { modal(`<div class="mhead"><div><h2>${title}</h2><small>${esc(x.loanId || "")}</small></div><button class="close">×</button></div><div class="details">${[["Loan ID", x.loanId], ["Customer Name", x.name || x.customer], ["Guarantor", x.guarantor?.name || x.guarantor], ["Loan Type", x.loanType || "Personal Loan"], ["Loan Amount", money(x.amount)], ["Repay Amount", money(x.repay)], ["Tenure", x.tenure + " Days"], ["EMI", money(x.emi)], ["Loan Approval Date", x.approval], ["First EMI Date", x.firstEmi], ["Last EMI Date", x.lastEmi], ["Loan Status", x.status], ["Executive", x.executive], ["Remarks", x.remarks]].map(a => `<div class="detail"><label>${a[0]}</label><b>${esc(a[1] || "—")}</b></div>`).join("")}</div><div class="people">${personCard("Customer Details", x)}${personCard("Guarantor Details", x.guarantor || {}, true)}</div><div class="foot"><button class="btn secondary close">Close</button></div>`); }
+function viewCommon(x, title) { modal(`<div class="mhead"><div><h2>${title}</h2><small>${esc(x.loanId || "")}</small></div><button class="close">×</button></div><div class="details">${[["Loan ID", x.loanId], ["Customer Name", x.name || x.customer], ["Guarantor", x.guarantor?.name || x.guarantor], ["Loan Type", x.loanType || "Personal Loan"], ["Given Amount", money(x.amount)], ["Repay Amount", money(x.repay)], ["Tenure", x.tenure + " Days"], ["EMI", money(x.emi)], ["Loan Approval Date", x.approval], ["First EMI Date", x.firstEmi], ["Last EMI Date", x.lastEmi], ["Loan Status", x.status], ["Executive", x.executive], ["Remarks", x.remarks]].map(a => `<div class="detail"><label>${a[0]}</label><b>${esc(a[1] || "—")}</b></div>`).join("")}</div><div class="people">${personCard("Customer Details", x)}${personCard("Guarantor Details", x.guarantor || {}, true)}</div><div class="foot"><button class="btn secondary close">Close</button></div>`); }
 
 function customizedLoanForm(id = "") {
   prefixForm(id);
@@ -1817,7 +1867,7 @@ async function prefixForm(id = "") {
   };
 }
 
-function formPrefix(x, id) { return `<form class="form" id="pf"><div class="grid">${sel("Loan Type", "type", types, x.type)}${num("Loan Amount", "amount", x.amount)}${num("Repay Amount", "repay", x.repay)}${num("EMI", "emi", x.emi)}${num("Tenure (Days)", "tenure", x.tenure)}</div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Save</button></div></form>`; }
+function formPrefix(x, id) { return `<form class="form" id="pf"><div class="grid"><div class="field"><label>Loan Type</label><input name="type" list="prefixLoanTypeOptions" value="${esc(x.type || "")}" required><datalist id="prefixLoanTypeOptions">${types.map(t => `<option value="${esc(t)}">`).join("")}</datalist></div>${num("Given Amount", "amount", x.amount)}${num("Repay Amount", "repay", x.repay)}${num("EMI", "emi", x.emi)}${num("Tenure (Days)", "tenure", x.tenure)}</div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Save</button></div></form>`; }
 
 function normalizeApplication(x) { return { ...x, name: x.customer, amount: +x.amount, guarantor: x.guarantorDetails || x.guarantor || {}, status: x.status, remarks: x.remarks || "" }; }
 function viewApp(id, rejected = false) { let x = (rejected ? get(K.r) : get(K.a)).find(v => v.id === id); if (x) viewCommon(normalizeApplication(x), rejected ? "Rejected Loan Details" : "Loan Application Details"); }
@@ -1942,8 +1992,9 @@ function addLoanForm(id="", referenceLoanId="") {
       ${referenceSection}
       <div class="loan-detail-section"><div class="title">Loan Details</div><div class="grid">
         <div class="field"><label>Prefix Loan</label><select name="prefixLoan" id="addLoanPrefix"><option value="">Select Prefix Loan / Manual Entry</option>${prefix.map(x=>`<option value="${esc(x.id)}" ${String(x.id)===String(data.prefixLoanId)?'selected':''}>${esc(x.id)} — ${esc(x.type)} — ${money(x.amount)}</option>`).join('')}</select></div>
-        ${sel('Loan Type','loanType',types,data.loanType||'')}
-        ${num('Loan Amount','loanAmount',data.loanAmount)}${num('Repay Amount','repayAmount',data.repayAmount)}${num('Penalty on Short Payment (₹)','penaltyFee',data.penaltyFee ?? 0)}${num('Tenure (Days)','tenure',data.tenure)}${num('EMI','emi',data.emi)}
+        <div class="field"><label>Loan Type</label><input name="loanType" list="loanTypeOptions" value="${esc(data.loanType||'')}" required><datalist id="loanTypeOptions">${[...new Set([...types,...prefix.map(x=>x.type),...loans.map(x=>x.loanType)].filter(Boolean))].map(x=>`<option value="${esc(x)}">`).join('')}</datalist></div>
+        ${num('Given Amount','loanAmount',data.loanAmount)}${num('Repay Amount','repayAmount',data.repayAmount)}${num('Penalty on Short Payment (₹)','penaltyFee',data.penaltyFee ?? 0)}${num('Tenure (Days)','tenure',data.tenure)}${num('EMI','emi',data.emi)}
+        <div class="field full"><label>Remarks</label><textarea name="remarks" rows="3">${esc(data.remarks||'')}</textarea></div>
         ${field('Start Date','startDate',data.startDate||'','date')}${field('End Date','endDate',data.endDate||'','date')}
         ${[1,2,3].map(n=>`<div class="field"><label>Executive ${n}${n===1?' (Required)':' (Optional)'}</label><select name="${n===1?'executive':`executive${n}Id`}" id="addLoanExecutive${n}"><option value="">${n===1?'Select Active Executive':'None'}</option>${activeEx.map(e=>`<option value="${n===1?esc(e.name):esc(e.executive_id ?? '')}" data-executive-id="${esc(e.executive_id ?? '')}" ${(n===1?e.name===data.executive:String(e.executive_id)===String(data[`executive${n}Id`]||''))?'selected':''}>${esc(e.name)}</option>`).join('')}</select></div>`).join('')}
       </div></div>
@@ -1955,7 +2006,7 @@ function addLoanForm(id="", referenceLoanId="") {
   function calcEnd(){if(start.value&&tenure.value>0){end.value=dateAdd(new Date(start.value+'T00:00:00'),+tenure.value);}}
   function calcTenure(){if(start.value&&end.value){const a=new Date(start.value+'T00:00:00'),b=new Date(end.value+'T00:00:00');const days=Math.round((b-a)/86400000);if(days>=0)tenure.value=days;}}
   prefixSelect.onchange=applyPrefix; start.onchange=()=>{calcEnd()}; end.onchange=calcTenure;
-  // Keep loan amount as an independent required input. Any two of Repay Amount,
+  // Keep given amount as an independent required input. Any two of Repay Amount,
   // Tenure and EMI calculate the third; EMI is whole rupees and day one absorbs rounding.
   let calculatingLoanValues = false;
   function syncLoanValues(changed) {
@@ -1984,7 +2035,7 @@ function addLoanForm(id="", referenceLoanId="") {
   repay.addEventListener('input', () => syncLoanValues('repay'));
   tenure.addEventListener('input', () => { calcEnd(); syncLoanValues('tenure'); });
   emi.addEventListener('input', () => syncLoanValues('emi'));
-  f.onsubmit=async e=>{e.preventDefault();const fd=new FormData(f), d=get(K.loans); if(!data.applicant)return toast('Applicant is mandatory.'); if(!fd.get('loanAmount')||+fd.get('loanAmount')<=0)return toast('Enter Loan Amount.'); if(!fd.get('repayAmount')||+fd.get('repayAmount')<+fd.get('loanAmount'))return toast('Repay Amount must be equal to or greater than Loan Amount.'); if(fd.get('penaltyFee')===''||!Number.isFinite(+fd.get('penaltyFee'))||+fd.get('penaltyFee')<0)return toast('Enter a valid Penalty amount (0 or more).'); if(!fd.get('tenure')||+fd.get('tenure')<=0)return toast('Enter valid Tenure.'); if(!fd.get('emi')||+fd.get('emi')<=0)return toast('Enter valid EMI.'); if(!fd.get('startDate'))return toast('Select Start Date.'); if(!fd.get('endDate'))calcEnd(); if(!fd.get('executive'))return toast('Select an Active Executive.');
+  f.onsubmit=async e=>{e.preventDefault();const fd=new FormData(f), d=get(K.loans); if(!data.applicant)return toast('Applicant is mandatory.'); if(!fd.get('loanAmount')||+fd.get('loanAmount')<=0)return toast('Enter Given Amount.'); if(!fd.get('repayAmount')||+fd.get('repayAmount')<+fd.get('loanAmount'))return toast('Repay Amount must be equal to or greater than Given Amount.'); if(fd.get('penaltyFee')===''||!Number.isFinite(+fd.get('penaltyFee'))||+fd.get('penaltyFee')<0)return toast('Enter a valid Penalty amount (0 or more).'); if(!fd.get('tenure')||+fd.get('tenure')<=0)return toast('Enter valid Tenure.'); if(!fd.get('emi')||+fd.get('emi')<=0)return toast('Enter valid EMI.'); if(!fd.get('startDate'))return toast('Select Start Date.'); if(!fd.get('endDate'))calcEnd(); if(!fd.get('executive'))return toast('Select an Active Executive.');
     const personIds = [data.applicant?.id, data.guarantor1?.id, data.guarantor2?.id].filter(Boolean).map(v => String(v));
     if (new Set(personIds).size !== personIds.length) return toast('Applicant, Guarantor 1 and Guarantor 2 must be different profiles.');
     if(source && !String(fd.get('referenceRemark')||'').trim())return toast('Enter Reference Remark.');
@@ -1995,7 +2046,7 @@ function addLoanForm(id="", referenceLoanId="") {
     const executive3Id = Number(f.querySelector('[name="executive3Id"]').value || 0) || null;
     const selectedExecIds = [assignedExecutiveId, executive2Id, executive3Id].filter(Boolean);
     if (new Set(selectedExecIds).size !== selectedExecIds.length) return toast('Select different executives for each slot.');
-    const o={...(old||{}),id:id||nextLoanId,applicant:data.applicant,guarantor1:data.guarantor1||null,guarantor2:data.guarantor2||null,prefixLoanId:prefixSelect.value,loanType:fd.get('loanType'),loanAmount:+fd.get('loanAmount'),repayAmount:+fd.get('repayAmount'),penaltyFee:+fd.get('penaltyFee'),tenure:+fd.get('tenure'),emi:+fd.get('emi'),startDate:fd.get('startDate'),endDate:fd.get('endDate'),executive:fd.get('executive'),assignedExecutiveId,executive2Id,executive3Id,status:(old?.status || 'Active'),createdBy:getSession()?.id || null,savedAt:new Date().toISOString()};
+    const o={...(old||{}),id:id||nextLoanId,applicant:data.applicant,guarantor1:data.guarantor1||null,guarantor2:data.guarantor2||null,prefixLoanId:prefixSelect.value,loanType:fd.get('loanType'),remarks:String(fd.get('remarks')||'').trim(),loanAmount:+fd.get('loanAmount'),repayAmount:+fd.get('repayAmount'),penaltyFee:+fd.get('penaltyFee'),tenure:+fd.get('tenure'),emi:+fd.get('emi'),startDate:fd.get('startDate'),endDate:fd.get('endDate'),executive:fd.get('executive'),assignedExecutiveId,executive2Id,executive3Id,status:(old?.status || 'Active'),createdBy:getSession()?.id || null,savedAt:new Date().toISOString()};
     if(source){o.referenceLoanId=source.id;o.referenceRemark=String(fd.get('referenceRemark')||'').trim();}
     try {
       if (DB_ONLINE) {
@@ -2051,7 +2102,7 @@ function loanExecutiveNames(loan = {}) {
   return names.join(', ');
 }
 
-function viewAddLoan(id){const x=get(K.loans).find(v=>String(v.id)===String(id));if(!x)return;window.__activeAddLoanId=id;window.__editingLoanId=id;const executiveNames=loanExecutiveNames(x);modal(`<div class="mhead"><div><div class="ey">Loan Management</div><h2>Loan Details</h2></div><button class="close">×</button></div><div class="loan-view-wrap"><div class="loan-party-grid">${addLoanPersonCard('applicant',x.applicant)}${addLoanPersonCard('guarantor1',x.guarantor1)}${addLoanPersonCard('guarantor2',x.guarantor2)}</div><div class="profile-view-section"><h3>Loan Details</h3><div class="profile-view-grid">${[['Loan ID',x.id],['Prefix Loan',x.prefixLoanId||'Manual Entry'],['Loan Type',x.loanType],['Loan Amount',money(x.loanAmount)],['Repay Amount',money(x.repayAmount)],['Penalty on Short Payment',money(x.penaltyFee ?? 0)],['Tenure',x.tenure+' Days'],['EMI',money(x.emi)],['Start Date',x.startDate],['End Date',x.endDate],['Executive',executiveNames || x.executive]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1]||'—')}</b></div>`).join('')}</div></div></div><div class="foot"><button class="btn secondary close">Close</button></div>`);hydrateLoanPersonImages();}
+function viewAddLoan(id){const x=get(K.loans).find(v=>String(v.id)===String(id));if(!x)return;window.__activeAddLoanId=id;window.__editingLoanId=id;const executiveNames=loanExecutiveNames(x);modal(`<div class="mhead"><div><div class="ey">Loan Management</div><h2>Loan Details</h2></div><button class="close">×</button></div><div class="loan-view-wrap"><div class="loan-party-grid">${addLoanPersonCard('applicant',x.applicant)}${addLoanPersonCard('guarantor1',x.guarantor1)}${addLoanPersonCard('guarantor2',x.guarantor2)}</div><div class="profile-view-section"><h3>Loan Details</h3><div class="profile-view-grid">${[['Loan ID',x.id],['Prefix Loan',x.prefixLoanId||'Manual Entry'],['Loan Type',x.loanType],['Given Amount',money(x.loanAmount)],['Repay Amount',money(x.repayAmount)],['Penalty on Short Payment',money(x.penaltyFee ?? 0)],['Tenure',x.tenure+' Days'],['EMI',money(x.emi)],['Start Date',x.startDate],['End Date',x.endDate],['Executive',executiveNames || x.executive]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1]||'—')}</b></div>`).join('')}</div></div></div><div class="foot"><button class="btn secondary close">Close</button></div>`);hydrateLoanPersonImages();}
 async function deleteAddLoan(id){
   if (!confirm('Move this loan to Close & Inactive? The SQL record will be preserved.')) return;
   try {
@@ -2286,7 +2337,10 @@ function renderPaymentModal(data, editPaymentId = "") {
       if (!response.ok) throw new Error(result.error || "Unable to save payment.");
       toast(isEdit ? "Payment updated" : "Payment saved");
       close();
-      render("addloan");
+      if (window.__returnToDashboardAfterPayment) {
+        window.__returnToDashboardAfterPayment = false;
+        render("dashboard");
+      } else render("addloan");
     } catch (error) {
       console.error(error);
       toast(error.message || "Unable to save payment.");
@@ -2322,7 +2376,7 @@ If you close it now, the loan will move to Close & Inactive and no more EMI will
 function mergeForm(id) {
   let x = id ? get(K.m).find(v => v.id === id) : {};
   let exs = get(K.e).filter(e => String(e.status || 'Active').toLowerCase() === 'active' && !['NRE', 'FAMILY'].includes(String(e.role || '').trim().toUpperCase())).map(e => `<option ${e.name === x.executive ? "selected" : ""}>${esc(e.name)}</option>`).join("");
-  modal(`<div class="mhead"><h2>${id ? "Edit" : "Add"} Merged Loan</h2><button class="close">×</button></div><form class="form" id="mf"><div class="grid">${field("Old Loan ID", "oldLoanId", x.oldLoanId || "")} ${field("Customer Name", "customer", x.customer || "")} ${num("Loan Amount", "loanAmount", x.loanAmount)} ${num("Balance", "balance", x.balance)} ${num("New Loan Amount", "newLoanAmount", x.newLoanAmount)}<div class="field"><label>Assigned Executive</label><select name="executive">${exs}</select></div></div><p class="form-help">Enter an existing Loan ID.</p><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Save</button></div></form>`);
+  modal(`<div class="mhead"><h2>${id ? "Edit" : "Add"} Merged Loan</h2><button class="close">×</button></div><form class="form" id="mf"><div class="grid">${field("Old Loan ID", "oldLoanId", x.oldLoanId || "")} ${field("Customer Name", "customer", x.customer || "")} ${num("Given Amount", "loanAmount", x.loanAmount)} ${num("Balance", "balance", x.balance)} ${num("New Given Amount", "newLoanAmount", x.newLoanAmount)}<div class="field"><label>Assigned Executive</label><select name="executive">${exs}</select></div></div><p class="form-help">Enter an existing Loan ID.</p><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Save</button></div></form>`);
   let f = $("#mf"), old = f.querySelector('[name="oldLoanId"]'), customer = f.querySelector('[name="customer"]'), amount = f.querySelector('[name="loanAmount"]');
   function lookup() { let c = get(K.c).find(v => String(v.loanId).toLowerCase() === old.value.trim().toLowerCase()); if (c) { customer.value = c.name; amount.value = c.amount; customer.readOnly = true; amount.readOnly = true; toast("Customer name & amount auto-filled"); } }
   old.addEventListener("change", lookup);
@@ -2338,7 +2392,7 @@ function mergeForm(id) {
   };
 }
 
-function viewMerged(id) { let x = get(K.m).find(v => v.id === id); if (!x) return; modal(`<div class="mhead"><h2>Merged Loan Details</h2><button class="close">×</button></div><div class="details">${[["Old Loan ID", x.oldLoanId], ["Customer Name", x.customer], ["Loan Amount", money(x.loanAmount)], ["Balance", money(x.balance)], ["New Loan Amount", money(x.newLoanAmount)], ["Assigned Executive", x.executive]].map(a => `<div class="detail"><label>${a[0]}</label><b>${esc(a[1])}</b></div>`).join("")}</div><div class="foot"><button class="btn secondary close">Close</button></div>`); }
+function viewMerged(id) { let x = get(K.m).find(v => v.id === id); if (!x) return; modal(`<div class="mhead"><h2>Merged Loan Details</h2><button class="close">×</button></div><div class="details">${[["Old Loan ID", x.oldLoanId], ["Customer Name", x.customer], ["Given Amount", money(x.loanAmount)], ["Balance", money(x.balance)], ["New Given Amount", money(x.newLoanAmount)], ["Assigned Executive", x.executive]].map(a => `<div class="detail"><label>${a[0]}</label><b>${esc(a[1])}</b></div>`).join("")}</div><div class="foot"><button class="btn secondary close">Close</button></div>`); }
 
 async function del(k, id, p) { 
   if (!confirm("Delete this record?")) return;
@@ -2402,7 +2456,11 @@ function applyCurrentPageSearch() {
   const query = $("#search").value.trim().toLocaleLowerCase();
   const records = all("#app tbody tr, #app .dashboard-loan-row");
   for (const record of records) {
-    record.hidden = query !== "" && !record.textContent.toLocaleLowerCase().includes(query);
+    const table = record.closest("table");
+    const columnFilters = table ? [...table.querySelectorAll("thead th .column-filter")] : [];
+    const matchesColumns = columnFilters.every((input, index) => !input.value.trim() || (record.cells[index]?.textContent || "").toLocaleLowerCase().includes(input.value.trim().toLocaleLowerCase()));
+    const localSearch = table?.id ? document.querySelector(`.find[data-table="${table.id}"]`)?.value.trim().toLocaleLowerCase() || "" : "";
+    record.hidden = (query !== "" && !record.textContent.toLocaleLowerCase().includes(query)) || (localSearch !== "" && !record.textContent.toLocaleLowerCase().includes(localSearch)) || !matchesColumns;
   }
 }
 

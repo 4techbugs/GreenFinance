@@ -20,6 +20,7 @@ const deploymentFiles = [
   "Transaction_SQL_Migration.sql",
   "Executive_Username_Unique_Migration.sql",
   "PrefixLoan_SQL_Migration.sql",
+  "Loan_Profile_Enhancements_Migration.sql",
   "PrefixLoan_SQL_Setup.sql"
 ];
 

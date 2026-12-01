@@ -553,3 +553,5 @@ nav a:focus-visible{outline:2px solid #a6c5ff;outline-offset:2px}
     gap:7px;font-size:11px;
   }
 }
+
+.column-filter{display:block;width:100%;min-width:72px;max-width:150px;margin-top:7px;padding:6px 8px;border:1px solid #dce3ec;border-radius:6px;background:#fff;color:#273244;font:inherit;font-size:10px;text-transform:none;letter-spacing:normal}.report-table-wrap .column-filter{font-size:10px}

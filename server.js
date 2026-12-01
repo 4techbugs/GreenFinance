@@ -139,6 +139,8 @@ function normalizeProfileRow(row = {}) {
     pan: row.pan ?? "",
     aadhaarProof,
     panProof,
+    otherDocument: parseProfileValue(row.other_document),
+    payerLocation: row.payer_location ?? "",
     selfImage,
     otherContacts
   };
@@ -226,6 +228,7 @@ function normalizeAddedLoanRow(row = {}) {
     prefixLoanId: row.prefix_loan_id ?? row.prefixLoanId ?? "",
     loanType: row.loan_type ?? row.loanType ?? "",
     loanAmount: Number(row.loan_amount ?? row.loanAmount ?? 0),
+    remarks: row.remarks ?? "",
     repayAmount: Number(row.repay_amount ?? row.repayAmount ?? 0),
     penaltyFee: Number(row.penalty_fee ?? row.penaltyFee ?? 0),
     tenure: Number(row.tenure ?? 0),
@@ -720,7 +723,7 @@ app.get("/api/profiles", async (req, res) => {
              ${columnMap.aadhaarProofColumn},
              ${columnMap.panProofColumn},
              ${columnMap.selfImageColumn},
-             ${columnMap.otherContactsColumn}
+             ${columnMap.otherContactsColumn}, payer_location, other_document
       FROM dbo.profiles
       ORDER BY profile_id;
     `);
@@ -782,7 +785,9 @@ app.post("/api/profiles", async (req, res) => {
       aadhaarProof: payload.aadhaarProof || null,
       panProof: payload.panProof || null,
       selfImage: payload.selfImage || null,
-      otherContacts: Array.isArray(payload.otherContacts) ? payload.otherContacts : []
+      otherContacts: Array.isArray(payload.otherContacts) ? payload.otherContacts : [],
+      payerLocation: String(payload.payerLocation || ""),
+      otherDocument: payload.otherDocument || null
     };
 
     const pool = await getPool();
@@ -812,7 +817,9 @@ app.post("/api/profiles", async (req, res) => {
       .input("aadhaar_proof", sql.NVarChar(sql.MAX), JSON.stringify(profile.aadhaarProof))
       .input("pan_proof", sql.NVarChar(sql.MAX), JSON.stringify(profile.panProof))
       .input("self_image", sql.NVarChar(sql.MAX), JSON.stringify(profile.selfImage))
-      .input("other_contacts", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherContacts));
+      .input("other_contacts", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherContacts))
+      .input("payer_location", sql.NVarChar(20), profile.payerLocation)
+      .input("other_document", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherDocument));
 
     if (columnMap.nameColumn === "name") {
       request.input("name", sql.NVarChar(200), profile.name);
@@ -869,13 +876,15 @@ app.post("/api/profiles", async (req, res) => {
       "pan_proof",
       "self_image",
       "other_contacts",
+      "payer_location",
+      "other_document",
       "created_at",
       "updated_at"
     ];
 
     await request.query(`
       INSERT INTO dbo.profiles (${insertColumns.filter(col => col !== "profile_id").join(", ")})
-      VALUES (@${columnMap.nameColumn === "name" ? "name" : "full_name"}, @age, @${columnMap.phoneColumn === "phone" ? "phone" : "phone_number"}, @${columnMap.emailColumn === "email" ? "email" : "email_address"}, @address, @${columnMap.workColumn === "work" ? "work" : "work_title"}, @work_place, @office_phone, @${columnMap.aadhaarColumn === "aadhaar" ? "aadhaar" : "aadhaar_number"}, @${columnMap.panColumn === "pan" ? "pan" : "pan_number"}, @aadhaar_proof, @pan_proof, @self_image, @other_contacts, SYSDATETIME(), SYSDATETIME());
+      VALUES (@${columnMap.nameColumn === "name" ? "name" : "full_name"}, @age, @${columnMap.phoneColumn === "phone" ? "phone" : "phone_number"}, @${columnMap.emailColumn === "email" ? "email" : "email_address"}, @address, @${columnMap.workColumn === "work" ? "work" : "work_title"}, @work_place, @office_phone, @${columnMap.aadhaarColumn === "aadhaar" ? "aadhaar" : "aadhaar_number"}, @${columnMap.panColumn === "pan" ? "pan" : "pan_number"}, @aadhaar_proof, @pan_proof, @self_image, @other_contacts, @payer_location, @other_document, SYSDATETIME(), SYSDATETIME());
     `);
 
     res.json({ ok: true, profile: profile });
@@ -911,7 +920,9 @@ app.put("/api/profiles/:id", async (req, res) => {
       aadhaarProof: payload.aadhaarProof || null,
       panProof: payload.panProof || null,
       selfImage: payload.selfImage || null,
-      otherContacts: Array.isArray(payload.otherContacts) ? payload.otherContacts : []
+      otherContacts: Array.isArray(payload.otherContacts) ? payload.otherContacts : [],
+      payerLocation: String(payload.payerLocation || ""),
+      otherDocument: payload.otherDocument || null
     };
 
     const pool = await getPool();
@@ -941,7 +952,9 @@ app.put("/api/profiles/:id", async (req, res) => {
       .input("aadhaar_proof", sql.NVarChar(sql.MAX), JSON.stringify(profile.aadhaarProof))
       .input("pan_proof", sql.NVarChar(sql.MAX), JSON.stringify(profile.panProof))
       .input("self_image", sql.NVarChar(sql.MAX), JSON.stringify(profile.selfImage))
-      .input("other_contacts", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherContacts));
+      .input("other_contacts", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherContacts))
+      .input("payer_location", sql.NVarChar(20), profile.payerLocation)
+      .input("other_document", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherDocument));
 
     if (columnMap.nameColumn === "name") {
       request.input("name", sql.NVarChar(200), profile.name);
@@ -997,6 +1010,8 @@ app.put("/api/profiles/:id", async (req, res) => {
       `pan_proof = @pan_proof`,
       `self_image = @self_image`,
       `other_contacts = @other_contacts`,
+      `payer_location = @payer_location`,
+      `other_document = @other_document`,
       `updated_at = SYSDATETIME()`
     ];
 
@@ -1045,7 +1060,7 @@ app.get("/api/loans", async (req, res) => {
       filter = "WHERE assigned_executive_id = @assigned_executive_id OR executive2_id = @assigned_executive_id OR executive3_id = @assigned_executive_id OR LOWER(LTRIM(RTRIM(executive))) = LOWER(LTRIM(RTRIM(@assigned_executive)))";
     }
     const result = await request.query(`
-      SELECT loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, repay_amount, penalty_fee, tenure, emi,
+      SELECT loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, repay_amount, penalty_fee, tenure, emi, remarks,
              start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at
       FROM dbo.added_loans
       ${filter}
@@ -1088,6 +1103,7 @@ app.post("/api/loans", async (req, res) => {
       guarantor2: normalizeLoanReference(payload.guarantor2),
       prefixLoanId: payload.prefixLoanId || "",
       loanType: payload.loanType || "",
+      remarks: String(payload.remarks || "").trim(),
       loanAmount: Number(payload.loanAmount || 0),
       repayAmount: Number(payload.repayAmount || 0),
       penaltyFee: Math.max(0, Number(payload.penaltyFee ?? 0)),
@@ -1178,6 +1194,7 @@ app.post("/api/loans", async (req, res) => {
         .input("guarantor2", sql.Int, loan.guarantor2 ?? null)
         .input("prefix_loan_id", sql.NVarChar(50), loan.prefixLoanId)
         .input("loan_type", sql.NVarChar(200), loan.loanType)
+        .input("remarks", sql.NVarChar(2000), loan.remarks)
         .input("loan_amount", sql.Decimal(18, 2), loan.loanAmount)
         .input("repay_amount", sql.Decimal(18, 2), loan.repayAmount)
         .input("penalty_fee", sql.Decimal(18, 2), loan.penaltyFee)
@@ -1193,9 +1210,9 @@ app.post("/api/loans", async (req, res) => {
         .input("saved_at", sql.DateTime2, loan.savedAt || new Date())
         .query(`
           INSERT INTO dbo.added_loans
-            (loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, repay_amount, penalty_fee, tenure, emi, start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at, created_at, updated_at)
+            (loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, repay_amount, penalty_fee, tenure, emi, start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at, remarks, created_at, updated_at)
           VALUES
-            (@loan_id, @applicant, @guarantor1, @guarantor2, @prefix_loan_id, @loan_type, @loan_amount, @repay_amount, @penalty_fee, @tenure, @emi, @start_date, @end_date, @executive, @assigned_executive_id, @executive2_id, @executive3_id, @status, @saved_at, SYSDATETIME(), SYSDATETIME());
+            (@loan_id, @applicant, @guarantor1, @guarantor2, @prefix_loan_id, @loan_type, @loan_amount, @repay_amount, @penalty_fee, @tenure, @emi, @start_date, @end_date, @executive, @assigned_executive_id, @executive2_id, @executive3_id, @status, @saved_at, @remarks, SYSDATETIME(), SYSDATETIME());
         `);
 
       await new sql.Request(tx)
@@ -1278,6 +1295,7 @@ app.put("/api/loans/:id", async (req, res) => {
       guarantor2: normalizeLoanReference(payload.guarantor2),
       prefixLoanId: payload.prefixLoanId || "",
       loanType: payload.loanType || "",
+      remarks: String(payload.remarks || "").trim(),
       loanAmount: Number(payload.loanAmount || 0),
       repayAmount: Number(payload.repayAmount || 0),
       penaltyFee: Math.max(0, Number(payload.penaltyFee ?? 0)),
@@ -1298,6 +1316,7 @@ app.put("/api/loans/:id", async (req, res) => {
       .input("guarantor2", sql.Int, loan.guarantor2 ?? null)
       .input("prefix_loan_id", sql.NVarChar(50), loan.prefixLoanId)
       .input("loan_type", sql.NVarChar(200), loan.loanType)
+      .input("remarks", sql.NVarChar(2000), loan.remarks)
       .input("loan_amount", sql.Decimal(18, 2), loan.loanAmount)
       .input("repay_amount", sql.Decimal(18, 2), loan.repayAmount)
       .input("penalty_fee", sql.Decimal(18, 2), loan.penaltyFee)
@@ -1318,6 +1337,7 @@ app.put("/api/loans/:id", async (req, res) => {
             guarantor2 = @guarantor2,
             prefix_loan_id = @prefix_loan_id,
             loan_type = @loan_type,
+            remarks = @remarks,
             loan_amount = @loan_amount,
             repay_amount = @repay_amount,
             penalty_fee = @penalty_fee,
@@ -1744,6 +1764,54 @@ app.get("/api/payments/today", async (req, res) => {
     const pool = await getPool();
     const result = await pool.request().query(`SELECT SYSDATETIME() AS server_now;`);
     res.json({ ok: true, serverNow: result.recordset[0].server_now });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
+  }
+});
+
+app.get("/api/payments/due-today", async (req, res) => {
+  try {
+    await ensureDatabaseSchema();
+    const pool = await getPool();
+    const user = await requireUser(req, res, pool);
+    if (!user) return;
+    const loansResult = await pool.request()
+      .input("is_admin", sql.Bit, isAdmin(user) ? 1 : 0)
+      .input("executive_id", sql.Int, Number(user.id))
+      .input("executive_name", sql.NVarChar(200), user.name || "")
+      .query(`
+        SELECT l.loan_id, l.applicant, l.assigned_executive_id
+        FROM dbo.added_loans l
+        WHERE l.loan_status = N'Active'
+          AND (@is_admin = 1 OR l.assigned_executive_id = @executive_id OR l.executive2_id = @executive_id
+               OR l.executive3_id = @executive_id OR LOWER(LTRIM(RTRIM(l.executive))) = LOWER(LTRIM(RTRIM(@executive_name))))
+        ORDER BY l.loan_id;
+      `);
+    const due = [];
+    for (const item of loansResult.recordset) {
+      const executiveId = Number(item.assigned_executive_id || user.id);
+      const context = await getLoanPaymentContext(pool, item.loan_id, executiveId);
+      const payment = context.current;
+      if (!payment) continue;
+      const unpaid = Math.max(0, Number(payment.paying_amount || 0) - Number(payment.receiving_amount || 0));
+      const penalty = Math.max(0, Number(payment.penalty_amount || 0));
+      const amountDue = unpaid + penalty;
+      if (amountDue <= 0) continue;
+      const profile = await pool.request().input("profile_id", sql.Int, Number(item.applicant)).query(`
+        SELECT TOP 1 name FROM dbo.profiles WHERE profile_id = @profile_id;
+      `);
+      due.push({
+        loanId: item.loan_id,
+        customerName: profile.recordset[0]?.name || "Customer",
+        dueDate: payment.payment_date,
+        amountDue,
+        installmentDue: unpaid,
+        penaltyDue: penalty,
+        paymentId: Number(payment.payment_id)
+      });
+    }
+    const today = await pool.request().query(`SELECT CONVERT(char(10), CAST(SYSDATETIME() AS date), 23) AS server_date;`);
+    res.json({ ok: true, date: today.recordset[0].server_date, data: due });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
