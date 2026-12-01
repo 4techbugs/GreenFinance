@@ -1546,7 +1546,7 @@ function render(p = "dashboard", fromHistory = false) {
 
   if (p === "addloan") {
     const session = getSession();
-    let d = get(K.loans).filter(x => String(x.status || "Active") === "Active").sort((a,b)=>(Date.parse(b.savedAt||"")||0)-(Date.parse(a.savedAt||"")||0));
+    let d = get(K.loans).filter(x => String(x.status || "Active") === "Active").sort((a,b) => { const aId = Number(String(a.id).match(/(\d+)$/)?.[1] || a.id) || 0; const bId = Number(String(b.id).match(/(\d+)$/)?.[1] || b.id) || 0; return aId - bId || String(a.id).localeCompare(String(b.id), undefined, { numeric: true }); });
     if (isExecutiveUser()) d = d.filter(x => Number(x.assignedExecutiveId) === Number(session.id) || Number(x.executive2Id) === Number(session.id) || Number(x.executive3Id) === Number(session.id) || String(x.executive || "").trim().toLowerCase() === String(session.name || "").trim().toLowerCase());
     const loanRows = (d || []).map(x => {
       const applicant = resolveProfileObject(x.applicant);
@@ -1584,6 +1584,29 @@ function render(p = "dashboard", fromHistory = false) {
 
   $("#app").innerHTML = `<div class="content">${h}</div>`;
   bind();
+  if (p === "addloan") {
+    const loanTable = $("#alt");
+    const loanIdHeader = loanTable?.querySelector("thead th");
+    const loanBody = loanTable?.tBodies[0];
+    if (loanIdHeader && loanBody) {
+      loanIdHeader.classList.add("sortable-header");
+      loanIdHeader.title = "Click to sort Loan ID";
+      let ascending = true;
+      loanIdHeader.addEventListener("click", event => {
+        if (event.target.closest(".column-filter")) return;
+        ascending = !ascending;
+        const rows = [...loanBody.rows];
+        rows.sort((left, right) => {
+          const leftId = Number(String(left.cells[0].textContent.trim()).match(/(\d+)$/)?.[1] || left.cells[0].textContent) || 0;
+          const rightId = Number(String(right.cells[0].textContent.trim()).match(/(\d+)$/)?.[1] || right.cells[0].textContent) || 0;
+          const result = leftId - rightId || left.cells[0].textContent.trim().localeCompare(right.cells[0].textContent.trim(), undefined, { numeric: true });
+          return ascending ? result : -result;
+        });
+        loanBody.replaceChildren(...rows);
+        applyCurrentPageSearch();
+      });
+    }
+  }
   applyCurrentPageSearch();
   if (p === "dashboard") refreshTodayDue();
 }
