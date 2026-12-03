@@ -376,18 +376,19 @@ function apiFetch(input, init = {}) {
 }
 
 function isAdminUser() {
-  return String(getSession()?.role || "").toLowerCase() === "admin";
+  return ["admin", "superadmin"].includes(String(getSession()?.role || "").trim().toLowerCase());
 }
+function isSuperAdminUser() { return String(getSession()?.role || "").trim().toLowerCase() === "superadmin"; }
 function isExecutiveUser() { return !isAdminUser() && !!getSession(); }
 function applyRolePermissions() {
   const admin = isAdminUser();
   all('nav a').forEach(a => {
     const page = a.dataset.p;
-    const hide = !admin && ['executives','prefix','closeinactive'].includes(page);
+    const hide = !admin && ['executives','prefix','closeinactive','pendingloans'].includes(page);
     a.style.display = hide ? 'none' : '';
   });
   const badgeEl = document.querySelector('header .admin');
-  if (badgeEl) { const s=getSession(); badgeEl.innerHTML = `${admin ? 'AD' : 'EX'} <b>${esc(s?.name || (admin ? 'Admin' : 'Executive'))}</b>`; }
+  if (badgeEl) { const s=getSession(); badgeEl.innerHTML = `${admin ? (isSuperAdminUser() ? 'SA' : 'AD') : 'EX'} <b>${esc(s?.name || (isSuperAdminUser() ? 'Super Admin' : admin ? 'Admin' : 'Executive'))}</b>`; }
 }
 
 
@@ -1560,6 +1561,17 @@ function render(p = "dashboard", fromHistory = false) {
       tableCard("Active Loan List", ["Loan ID", "Applicant", "Repay Amount", "Tenure", "Executive", "Action"], loanRows, "alt");
   }
 
+  if (p === "pendingloans") {
+    if (!isAdminUser()) return render("addloan");
+    const pending = get(K.loans).filter(x => String(x.status || "").toLowerCase() === "pending");
+    const rows = pending.map(x => {
+      const applicant = resolveProfileObject(x.applicant);
+      const canApprove = isSuperAdminUser() || Number(x.loanAmount) <= 30000;
+      return `<tr><td>${esc(x.id)}</td><td><b>${esc(applicant?.name || "-")}</b></td><td>${money(x.loanAmount)}</td><td>${esc(x.executive || "-")}</td><td>${badge("Pending")}</td><td>${canApprove ? `<button class="btn success" onclick="approveAddedLoan('${esc(String(x.id))}')">Approve &amp; Disburse</button>` : `<small>Requires Super Admin</small>`} <button class="btn secondary" onclick="viewAddLoan('${esc(String(x.id))}')">View</button></td></tr>`;
+    }).join("");
+    h = head("Pending Loan Approvals", "Admin: up to Rs 30,000 - Super Admin: any amount") + tableCard("Awaiting Approval", ["Loan ID", "Applicant", "Given Amount", "Executive", "Status", "Action"], rows, "pendingloanstable");
+  }
+
   if (p === "closeinactive") {
     if (!isAdminUser()) return render("addloan");
     let d = get(K.loans).filter(x => ["Closed", "Inactive"].includes(String(x.status || ""))).sort((a,b)=>(Date.parse(b.savedAt||"")||0)-(Date.parse(a.savedAt||"")||0));
@@ -1767,7 +1779,7 @@ function execForm(id) {
       ${sel("Status", "status", ["Active", "On Leave", "Inactive", "Resigned"], x.status)}
       ${id && isFamily
         ? `<div class="field"><label>Role</label><input type="text" value="NRE (Family)" readonly></div>`
-        : `<div class="field"><label>Role</label><label class="check-row"><input type="checkbox" name="isAdmin" ${String(x.role || "Executive").toLowerCase()==="admin" ? "checked" : ""}> Admin</label></div>
+        : `<div class="field"><label>Role</label><label class="check-row"><input type="checkbox" name="isAdmin" ${String(x.role || "Executive").toLowerCase()==="admin" ? "checked" : ""}> Admin</label>${(!id || isSuperAdminUser()) ? `<label class="check-row"><input type="checkbox" name="isSuperAdmin" ${String(x.role || "").toLowerCase()==="superadmin" ? "checked" : ""}> Super Admin</label>` : ""}</div>
            ${!id ? `<div class="field"><label>Family</label><label class="check-row"><input type="checkbox" name="family" id="familyExecutive"> Family</label><small class="file-help">Family records use Role = NRE, have no login credentials, and cannot log in.</small></div>` : ""}`}
       <div class="field"><label>Executive Photo (Optional)</label><input type="file" name="photo" accept="image/*">${existingImage ? `<img id="executivePhotoPreview" class="executive-edit-photo" src="${esc(existingImage)}" alt="Existing Executive Photo">` : `<div id="executivePhotoPreview" class="profile-image-empty">No photo uploaded</div>`}<small class="file-help">JPG, JPEG, PNG, WEBP, GIF or BMP • Maximum 1 MB${existingImage ? " • Existing photo will be kept if no new photo is selected" : ""}</small></div>
     </div>
@@ -1777,6 +1789,7 @@ function execForm(id) {
   const formEl = $("#ef");
   const familyCheck = formEl.querySelector('[name="family"]');
   const adminCheck = formEl.querySelector('[name="isAdmin"]');
+  const superAdminCheck = formEl.querySelector('[name="isSuperAdmin"]');
 
   function syncFamilyUI() {
     const family = isFamily || Boolean(familyCheck?.checked);
@@ -1793,7 +1806,10 @@ function execForm(id) {
       if (family) passInput.value = "";
     }
     if (adminCheck) adminCheck.disabled = family;
+    if (superAdminCheck) superAdminCheck.disabled = family;
   }
+  adminCheck?.addEventListener("change", () => { if (adminCheck.checked && superAdminCheck) superAdminCheck.checked = false; });
+  superAdminCheck?.addEventListener("change", () => { if (superAdminCheck.checked && adminCheck) adminCheck.checked = false; });
   familyCheck?.addEventListener("change", syncFamilyUI);
   syncFamilyUI();
 
@@ -1831,7 +1847,7 @@ function execForm(id) {
       password: family ? "" : o.password,
       joining: o.joining,
       status: o.status || "Active",
-      role: family ? "NRE" : (f.get("isAdmin") === "on" ? "Admin" : "Executive"),
+      role: family ? "NRE" : (f.get("isSuperAdmin") === "on" ? "SuperAdmin" : f.get("isAdmin") === "on" ? "Admin" : "Executive"),
       family,
       photo: newPhoto || old?.photo || old?.selfImage || null
     };
@@ -2221,6 +2237,17 @@ function loanExecutiveNames(loan = {}) {
 }
 
 function viewAddLoan(id){const x=get(K.loans).find(v=>String(v.id)===String(id));if(!x)return;window.__activeAddLoanId=id;window.__editingLoanId=id;const executiveNames=loanExecutiveNames(x);modal(`<div class="mhead"><div><div class="ey">Loan Management</div><h2>Loan Details</h2></div><button class="close">×</button></div><div class="loan-view-wrap"><div class="loan-party-grid">${addLoanPersonCard('applicant',x.applicant)}${addLoanPersonCard('guarantor1',x.guarantor1)}${addLoanPersonCard('guarantor2',x.guarantor2)}</div><div class="profile-view-section"><h3>Loan Details</h3><div class="profile-view-grid">${[['Loan ID',x.id],['Prefix Loan',x.prefixLoanId||'Manual Entry'],['Loan Type',x.loanType],['Given Amount',money(x.loanAmount)],['File Charge',money(x.fileCharge ?? 0)],['Repay Amount',money(x.repayAmount)],['Penalty on Short Payment',money(x.penaltyFee ?? 0)],['Tenure',x.tenure+' Days'],['EMI',money(x.emi)],['Start Date',x.startDate],['End Date',x.endDate],['Executive',executiveNames || x.executive]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1]||'—')}</b></div>`).join('')}</div></div></div><div class="foot"><button class="btn secondary close">Close</button></div>`);hydrateLoanPersonImages();}
+async function approveAddedLoan(id) {
+  try {
+    const response = await apiFetch(`/api/loans/${encodeURIComponent(id)}/approve`, { method: "POST" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Loan approval failed.");
+    put(K.loans, get(K.loans).map(loan => String(loan.id) === String(id) ? { ...loan, status: "Active" } : loan));
+    render("pendingloans");
+    toast("Loan approved and disbursed.");
+  } catch (error) { toast(error.message || "Loan approval failed."); }
+}
+
 async function deleteAddLoan(id){
   if (!confirm('Move this loan to Close & Inactive? The SQL record will be preserved.')) return;
   try {

@@ -280,7 +280,8 @@ async function getAuthenticatedUser(req, pool) {
   return { id: Number(row.executive_id), code: row.executive_code, name: row.full_name, username: row.username, status: row.status, role: String(row.role || 'Executive') };
 }
 
-function isAdmin(user) { return String(user?.role || '').toLowerCase() === 'admin'; }
+function isSuperAdmin(user) { return String(user?.role || '').trim().toLowerCase() === 'superadmin'; }
+function isAdmin(user) { return ['admin', 'superadmin'].includes(String(user?.role || '').trim().toLowerCase()); }
 
 async function requireUser(req, res, pool) {
   const user = await getAuthenticatedUser(req, pool);
@@ -1081,7 +1082,7 @@ app.post("/api/loans", async (req, res) => {
     await ensureDatabaseSchema();
     const authPool = await getPool();
     const user = await requireUser(req, res, authPool);
-    if (!user || !isAdmin(user)) { if (user) res.status(403).json({ok:false,error:"Only Admin can create new loans."}); return; }
+    if (!user || !isAdmin(user)) { if (user) res.status(403).json({ok:false,error:"Only Admin or Super Admin can create new loans."}); return; }
     const pool = await getPool();
 
     const existingLoanIds = (await pool.request().query(`SELECT loan_id FROM dbo.added_loans;`)).recordset
@@ -1116,14 +1117,13 @@ app.post("/api/loans", async (req, res) => {
       startDate: payload.startDate || "",
       endDate: payload.endDate || "",
       executive: payload.executive || "",
-      status: "Active",
+      status: "Pending",
       savedAt: payload.savedAt || new Date().toISOString()
     };
 
     if (!Number.isFinite(loan.fileCharge) || loan.fileCharge < 0 || loan.fileCharge > loan.loanAmount) {
       return res.status(400).json({ ok: false, error: "File Charge must be between 0 and Given Amount." });
     }
-    const disbursementDebit = loan.loanAmount - loan.fileCharge;
 
     if (loan.repayAmount < loan.loanAmount) {
       return res.status(400).json({ ok: false, error: "Repay Amount must be equal to or greater than Loan Amount." });
@@ -1139,9 +1139,10 @@ app.post("/api/loans", async (req, res) => {
     if (loan.applicant !== null && loan.applicant !== undefined) {
       const activeCheck = await pool.request()
         .input("applicant", sql.Int, Number(loan.applicant))
-        .query(`SELECT TOP 1 loan_id FROM dbo.added_loans WHERE applicant = @applicant AND loan_status = N'Active' ORDER BY loan_id DESC;`);
+        .query(`SELECT TOP 1 loan_id, loan_status FROM dbo.added_loans WHERE applicant = @applicant AND loan_status IN (N'Active',N'Pending') ORDER BY loan_id DESC;`);
       if (activeCheck.recordset.length) {
-        return res.status(409).json({ ok: false, code: "ACTIVE_LOAN_EXISTS", error: "This customer already has an active loan. Close or inactivate the existing loan before issuing another loan.", activeLoanId: activeCheck.recordset[0].loan_id });
+        const pending = String(activeCheck.recordset[0].loan_status) === "Pending";
+        return res.status(409).json({ ok: false, code: pending ? "PENDING_LOAN_EXISTS" : "ACTIVE_LOAN_EXISTS", error: pending ? "This customer already has a loan awaiting approval." : "This customer already has an active loan. Close or inactivate the existing loan before issuing another loan.", activeLoanId: activeCheck.recordset[0].loan_id });
       }
     }
 
@@ -1156,17 +1157,6 @@ app.post("/api/loans", async (req, res) => {
         return res.status(400).json({ ok: false, error: "Reference loan customer does not match the new loan customer." });
       }
       if (!referenceRemark) return res.status(400).json({ ok: false, error: "Reference Remark is required for a new loan from Close & Inactive." });
-    }
-
-    const createdBy = Number(payload.createdBy);
-    const createdById = Number.isInteger(createdBy) && createdBy > 0 ? createdBy : null;
-    if (createdById !== null) {
-      const ex = await pool.request()
-        .input("executive_id", sql.Int, createdById)
-        .query(`SELECT TOP 1 executive_id FROM dbo.executives WHERE executive_id = @executive_id;`);
-      if (!ex.recordset.length) {
-        return res.status(400).json({ ok: false, error: "Invalid logged-in Executive ID." });
-      }
     }
 
     // The loan transaction must point to the active account selected for the loan.
@@ -1216,62 +1206,13 @@ app.post("/api/loans", async (req, res) => {
         .input("assigned_executive_id", sql.Int, assignedExecutiveId)
         .input("executive2_id", sql.Int, optionalExecutiveIds[0])
         .input("executive3_id", sql.Int, optionalExecutiveIds[1])
-        .input("status", sql.NVarChar(20), "Active")
+        .input("status", sql.NVarChar(20), "Pending")
         .input("saved_at", sql.DateTime2, loan.savedAt || new Date())
         .query(`
           INSERT INTO dbo.added_loans
             (loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, file_charge, repay_amount, penalty_fee, tenure, emi, start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at, remarks, created_at, updated_at)
           VALUES
             (@loan_id, @applicant, @guarantor1, @guarantor2, @prefix_loan_id, @loan_type, @loan_amount, @file_charge, @repay_amount, @penalty_fee, @tenure, @emi, @start_date, @end_date, @executive, @assigned_executive_id, @executive2_id, @executive3_id, @status, @saved_at, @remarks, SYSDATETIME(), SYSDATETIME());
-        `);
-
-      await new sql.Request(tx)
-        .input("from_ac", sql.Int, Number(user.id))
-        .input("to_loan", sql.NVarChar(50), loanId)
-        .input("amount", sql.Decimal(18, 2), disbursementDebit)
-        .input("loan_credit_amount", sql.Decimal(18, 2), loan.loanAmount)
-        .query(`
-          INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, loan_credit_amount, remark)
-          VALUES (CAST(SYSDATETIME() AS date), @from_ac, NULL, NULL, @to_loan, @amount, @loan_credit_amount, N'Loan disbursed');
-        `);
-
-      await new sql.Request(tx)
-        .input("loan_id", sql.NVarChar(50), loanId)
-        .input("start_date", sql.Date, loan.startDate)
-        .input("tenure", sql.Int, loan.tenure)
-        .input("emi", sql.Decimal(18, 2), loan.emi)
-        .input("created_by", sql.Int, createdById)
-        .input("reference_id", sql.NVarChar(50), referenceLoanId || null)
-        .input("reference_remark", sql.NVarChar(1000), referenceLoanId ? referenceRemark : null)
-        .query(`
-          ;WITH Days AS (
-            SELECT 1 AS day_number
-            UNION ALL
-            SELECT day_number + 1 FROM Days WHERE day_number < @tenure
-          )
-          INSERT INTO dbo.tb_loan_payment
-            (loan_id, payment_date, day_number, emi_amount, paying_amount, receiving_amount,
-             remaining_amount, penalty_amount, penalty_paid, discount_amount, reference_id, reference_remark, remark, status,
-             created_by, created_date)
-          SELECT
-            @loan_id,
-            DATEADD(day, day_number - 1, @start_date),
-            day_number,
-            @emi,
-            @emi,
-            0,
-            0,
-            0,
-            0,
-            0,
-            @reference_id,
-            @reference_remark,
-            NULL,
-            N'Pending',
-            @created_by,
-            SYSDATETIME()
-          FROM Days
-          OPTION (MAXRECURSION 0);
         `);
 
       await tx.commit();
@@ -1285,6 +1226,50 @@ app.post("/api/loans", async (req, res) => {
     console.error("Create loan failed:", e);
     res.status(500).json({ ok: false, error: e.message });
   }
+});
+
+// Loan creation only queues a request. Ledger disbursement and repayment schedule
+// are created together after an authorized approval.
+app.post("/api/loans/:id/approve", async (req, res) => {
+  try {
+    await ensureDatabaseSchema();
+    const pool = await getPool();
+    const user = await requireUser(req, res, pool);
+    if (!user || !isAdmin(user)) { if (user) res.status(403).json({ ok: false, error: "Only Admin or Super Admin can approve loans." }); return; }
+    const loanId = String(req.params.id || "").trim();
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      const result = await new sql.Request(tx)
+        .input("loan_id", sql.NVarChar(50), loanId)
+        .query(`SELECT TOP 1 loan_id, loan_amount, file_charge, repay_amount, tenure, emi, start_date FROM dbo.added_loans WITH (UPDLOCK, HOLDLOCK) WHERE loan_id=@loan_id AND loan_status=N'Pending';`);
+      const loan = result.recordset[0];
+      if (!loan) { await tx.rollback(); return res.status(404).json({ ok: false, error: "Pending loan not found." }); }
+      if (!isSuperAdmin(user) && Number(loan.loan_amount) > 30000) {
+        await tx.rollback();
+        return res.status(403).json({ ok: false, error: "Loans over ₹30,000 require Super Admin approval." });
+      }
+      await new sql.Request(tx)
+        .input("from_ac", sql.Int, Number(user.id))
+        .input("to_loan", sql.NVarChar(50), loanId)
+        .input("amount", sql.Decimal(18, 2), Number(loan.loan_amount) - Number(loan.file_charge || 0))
+        .input("loan_credit_amount", sql.Decimal(18, 2), Number(loan.loan_amount))
+        .query(`INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, loan_credit_amount, remark) VALUES (CAST(SYSDATETIME() AS date), @from_ac, NULL, NULL, @to_loan, @amount, @loan_credit_amount, N'Loan disbursed');`);
+      await new sql.Request(tx)
+        .input("loan_id", sql.NVarChar(50), loanId)
+        .input("start_date", sql.Date, loan.start_date)
+        .input("tenure", sql.Int, Number(loan.tenure))
+        .input("emi", sql.Decimal(18, 2), Number(loan.emi))
+        .input("created_by", sql.Int, Number(user.id))
+        .query(`;WITH Days AS (SELECT 1 AS day_number UNION ALL SELECT day_number+1 FROM Days WHERE day_number < @tenure)
+          INSERT INTO dbo.tb_loan_payment (loan_id,payment_date,day_number,emi_amount,paying_amount,receiving_amount,remaining_amount,penalty_amount,penalty_paid,discount_amount,remark,status,created_by,created_date)
+          SELECT @loan_id, DATEADD(day,day_number-1,@start_date),day_number,@emi,@emi,0,0,0,0,0,NULL,N'Pending',@created_by,SYSDATETIME() FROM Days OPTION (MAXRECURSION 0);`);
+      await new sql.Request(tx).input("loan_id", sql.NVarChar(50), loanId)
+        .query(`UPDATE dbo.added_loans SET loan_status=N'Active', updated_at=SYSDATETIME() WHERE loan_id=@loan_id AND loan_status=N'Pending';`);
+      await tx.commit();
+      return res.json({ ok: true, status: "Active" });
+    } catch (error) { try { await tx.rollback(); } catch (_) {} throw error; }
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
 app.put("/api/loans/:id", async (req, res) => {
@@ -1341,7 +1326,6 @@ app.put("/api/loans/:id", async (req, res) => {
       .input("assigned_executive_id", sql.Int, Number(payload.assignedExecutiveId) || null)
       .input("executive2_id", sql.Int, payload.executive2Id ? Number(payload.executive2Id) : null)
       .input("executive3_id", sql.Int, payload.executive3Id ? Number(payload.executive3Id) : null)
-      .input("status", sql.NVarChar(20), loan.status || "Active")
       .input("saved_at", sql.DateTime2, loan.savedAt || new Date())
       .query(`
         UPDATE dbo.added_loans
@@ -1363,7 +1347,6 @@ app.put("/api/loans/:id", async (req, res) => {
             assigned_executive_id = @assigned_executive_id,
             executive2_id = @executive2_id,
             executive3_id = @executive3_id,
-            loan_status = @status,
             saved_at = @saved_at,
             updated_at = SYSDATETIME()
         WHERE loan_id = @loan_id;
@@ -2219,7 +2202,8 @@ app.post("/api/executives", async (req, res) => {
   const joining = String(payload.joining || new Date().toISOString().slice(0, 10));
   const status = String(payload.status || "Active").trim();
   const requestedRole = String(payload.role || "Executive").trim();
-  const role = family ? "NRE" : (requestedRole === "Admin" ? "Admin" : "Executive");
+  const normalizedRequestedRole = requestedRole.toLowerCase();
+  const role = family ? "NRE" : (normalizedRequestedRole === "admin" ? "Admin" : normalizedRequestedRole === "superadmin" ? "SuperAdmin" : "Executive");
   const executiveCode = `EX${Date.now().toString().slice(-10)}`;
   const photo = payload.photo || null;
 
@@ -2234,7 +2218,6 @@ app.post("/api/executives", async (req, res) => {
     const pool = await getPool();
     const user = await requireUser(req, res, pool);
     if (!user || !isAdmin(user)) { if (user) res.status(403).json({ok:false,error:"Only Admin can manage executives."}); return; }
-
     if (!family && await isExecutiveUsernameTaken(pool, username)) {
       return res.status(409).json({ ok: false, error: "This username is already taken. Please choose a different username." });
     }
@@ -2298,6 +2281,9 @@ app.put("/api/executives/:id", async (req, res) => {
     if (!current) return res.status(404).json({ok:false,error:"Executive not found."});
 
     const currentRole = String(current.role || "Executive").trim();
+    if (currentRole.toLowerCase() === "superadmin" && !isSuperAdmin(user)) {
+      return res.status(403).json({ ok: false, error: "Only a Super Admin can edit a Super Admin account." });
+    }
     // NRE/Family is permanent after creation; Edit cannot convert a normal executive into Family.
     if (currentRole.toLowerCase() === "nre" && String(payload.role || "NRE").trim().toLowerCase() !== "nre") {
       return res.status(400).json({ok:false,error:"Family/NRE records cannot be converted to Executive or Admin."});
@@ -2306,9 +2292,11 @@ app.put("/api/executives/:id", async (req, res) => {
       return res.status(400).json({ok:false,error:"An existing Executive/Admin cannot be converted to Family/NRE."});
     }
 
+    const requestedRole = String(payload.role || "Executive").trim().toLowerCase();
+    if (requestedRole === "superadmin" && !isSuperAdmin(user)) return res.status(403).json({ ok: false, error: "Only a Super Admin can assign the Super Admin role." });
     const role = currentRole.toLowerCase() === "nre"
       ? "NRE"
-      : (String(payload.role || "Executive").trim() === "Admin" ? "Admin" : "Executive");
+      : (requestedRole === "admin" ? "Admin" : requestedRole === "superadmin" ? "SuperAdmin" : "Executive");
     const isFamily = currentRole.toLowerCase() === "nre";
     const username = isFamily ? "" : normalizeExecutiveUsername(payload.username ?? current.username ?? "");
     const password = isFamily ? "" : String(payload.password ?? current.password_value ?? "").trim();
