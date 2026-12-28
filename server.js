@@ -128,10 +128,12 @@ function normalizeProfileRow(row = {}) {
   return {
     id: String(row.profile_id ?? row.id ?? ""),
     name: row.name ?? "",
+    dateOfBirth: row.date_of_birth ?? row.dob ?? "",
     age: row.age ?? "",
     phone: row.phone ?? "",
     email: row.email ?? "",
     address: row.address ?? "",
+    routeName: row.route_name ?? row.routeName ?? "",
     work: row.work ?? "",
     workPlace: row.work_place ?? "",
     officePhone: row.office_phone ?? "",
@@ -231,6 +233,8 @@ function normalizeAddedLoanRow(row = {}) {
     loanType: row.loan_type ?? row.loanType ?? "",
     loanAmount: Number(row.loan_amount ?? row.loanAmount ?? 0),
     fileCharge: Number(row.file_charge ?? row.fileCharge ?? 0),
+    disbursementMode: row.disbursement_mode ?? row.disbursementMode ?? "",
+    disbursementAccountId: row.disbursement_account_id ?? row.disbursementAccountId ?? null,
     remarks: row.remarks ?? "",
     repayAmount: Number(row.repay_amount ?? row.repayAmount ?? 0),
     penaltyFee: Number(row.penalty_fee ?? row.penaltyFee ?? 0),
@@ -259,6 +263,11 @@ async function ensureExecutiveColumns(pool) {
   if (!row.hasRole || !row.hasStatus) {
     throw new Error("Executive table requires Role and Status columns. Run the provided Role_Family_NRE_Migration.sql script in GreenFinanceDB; the application will not modify your database automatically.");
   }
+}
+
+function requestIpAddress(req) {
+  const forwarded = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return (forwarded || req.socket?.remoteAddress || "unknown").slice(0, 64);
 }
 
 async function getAuthenticatedUser(req, pool) {
@@ -302,11 +311,25 @@ function ensureDatabaseSchema() {
 async function initializeDatabaseSchema() {
   // IMPORTANT: Existing GreenFinanceDB tables are owned by the user.
   // Never create/alter/drop/rebuild existing business tables here.
-  // The payment workflow is the only schema this module is allowed to add.
+  // The payment workflow and append-only login audit are module-owned tables.
   try {
     const pool = await getPool();
     await ensureExecutiveColumns(pool);
     await pool.request().query(`
+      IF OBJECT_ID(N'dbo.executive_login_audit', N'U') IS NULL
+      BEGIN
+        CREATE TABLE dbo.executive_login_audit (
+          login_id BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_executive_login_audit PRIMARY KEY,
+          executive_id INT NOT NULL,
+          username NVARCHAR(80) NOT NULL,
+          login_time DATETIME2 NOT NULL CONSTRAINT DF_executive_login_audit_login_time DEFAULT SYSDATETIME(),
+          ip_address NVARCHAR(64) NOT NULL,
+          device NVARCHAR(500) NOT NULL
+        );
+        CREATE INDEX IX_executive_login_audit_executive_login_time
+          ON dbo.executive_login_audit(executive_id, login_time DESC, login_id DESC);
+      END;
+
       IF OBJECT_ID(N'dbo.tb_loan_payment', N'U') IS NULL
       BEGIN
         CREATE TABLE dbo.tb_loan_payment (
@@ -330,6 +353,23 @@ async function initializeDatabaseSchema() {
           modified_by INT NULL,
           modified_date DATETIME2 NULL
         );
+      END;
+
+      IF OBJECT_ID(N'dbo.tb_loan_payment_receipt', N'U') IS NULL
+      BEGIN
+        CREATE TABLE dbo.tb_loan_payment_receipt (
+          receipt_id BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_tb_loan_payment_receipt PRIMARY KEY,
+          payment_id BIGINT NOT NULL,
+          loan_id NVARCHAR(50) NOT NULL,
+          receipt_date DATE NOT NULL,
+          emi_amount DECIMAL(18,2) NOT NULL CONSTRAINT DF_tb_loan_payment_receipt_emi DEFAULT (0),
+          penalty_amount DECIMAL(18,2) NOT NULL CONSTRAINT DF_tb_loan_payment_receipt_penalty DEFAULT (0),
+          discount_amount DECIMAL(18,2) NOT NULL CONSTRAINT DF_tb_loan_payment_receipt_discount DEFAULT (0),
+          received_by INT NOT NULL,
+          created_at DATETIME2 NOT NULL CONSTRAINT DF_tb_loan_payment_receipt_created DEFAULT SYSDATETIME()
+        );
+        CREATE INDEX IX_tb_loan_payment_receipt_date_user
+          ON dbo.tb_loan_payment_receipt(receipt_date, received_by);
       END;
 
       IF OBJECT_ID(N'dbo.tb_loan_payment', N'U') IS NOT NULL
@@ -380,6 +420,7 @@ async function getProfileColumnMap() {
 
   return {
     nameColumn: names.has("name") ? "name" : (names.has("full_name") ? "full_name" : "name"),
+    dateOfBirthColumn: names.has("date_of_birth") ? "date_of_birth" : null,
     phoneColumn: names.has("phone") ? "phone" : (names.has("phone_number") ? "phone_number" : "phone"),
     emailColumn: names.has("email") ? "email" : (names.has("email_address") ? "email_address" : "email"),
     workColumn: names.has("work") ? "work" : (names.has("work_title") ? "work_title" : "work"),
@@ -409,6 +450,9 @@ function normalizeExecutiveRow(row = {}) {
     joining: row.joining_date ? new Date(row.joining_date).toISOString().slice(0, 10) : (row.joining || ""),
     status,
     role: String(row.role || row.Role || "Executive").trim() || "Executive",
+    last_login_time: row.last_login_time ?? null,
+    last_login_device: row.last_login_device ?? null,
+    last_login_ip: row.last_login_ip ?? null,
     photo: safeJsonParse(row.photo) || safeJsonParse(row.self_image) || null
   };
 }
@@ -475,8 +519,8 @@ app.post("/api/login", async (req, res) => {
   }
 
   try {
+    await ensureDatabaseSchema();
     const pool = await getPool();
-    await ensureExecutiveColumns(pool);
     const result = await pool.request()
       .input("username", sql.NVarChar(80), username)
       .input("password", sql.NVarChar(255), password)
@@ -502,6 +546,15 @@ app.post("/api/login", async (req, res) => {
     }
 
     const user = result.recordset[0];
+    await pool.request()
+      .input("executive_id", sql.Int, Number(user.executive_id))
+      .input("username", sql.NVarChar(80), String(user.username || username))
+      .input("ip_address", sql.NVarChar(64), requestIpAddress(req))
+      .input("device", sql.NVarChar(500), String(req.headers["user-agent"] || "Unknown device").slice(0, 500))
+      .query(`
+        INSERT INTO dbo.executive_login_audit (executive_id, username, login_time, ip_address, device)
+        VALUES (@executive_id, @username, SYSDATETIME(), @ip_address, @device);
+      `);
     return res.json({
       ok: true,
       user: {
@@ -525,6 +578,9 @@ app.post("/api/login", async (req, res) => {
 function normalizePrefixLoanRow(row = {}) {
   return {
     id: Number(row.id ?? 0),
+    planName: String(row.plan_name ?? row.planName ?? row.loan_type ?? row.type ?? "").trim(),
+    frequency: String(row.frequency ?? "Daily").trim(),
+    customDays: row.custom_days == null ? null : Number(row.custom_days),
     type: row.loan_type ?? row.type ?? "",
     amount: Number(row.loan_amount ?? row.amount ?? 0),
     repay: Number(row.repay_amount ?? row.repay ?? 0),
@@ -542,7 +598,7 @@ app.get("/api/prefix-loans", async (req, res) => {
     const user = await requireUser(req, res, pool);
     if (!user || !isAdmin(user)) { if (user) res.status(403).json({ok:false,error:"Only Admin can access Prefix Loans."}); return; }
     const result = await pool.request().query(`
-      SELECT id, loan_type, loan_amount, repay_amount, emi, tenure, created_at, updated_at
+      SELECT id, plan_name, frequency, custom_days, loan_type, loan_amount, repay_amount, emi, tenure, created_at, updated_at
       FROM dbo.prefix_loans
       ORDER BY id;
     `);
@@ -559,25 +615,34 @@ app.post("/api/prefix-loans", async (req, res) => {
     const user = await requireUser(req, res, authPool);
     if (!user || !isAdmin(user)) { if (user) res.status(403).json({ok:false,error:"Only Admin can manage Prefix Loans."}); return; }
     const payload = req.body || {};
+    const planName = String(payload.planName ?? payload.plan_name ?? "").trim();
+    const frequency = String(payload.frequency ?? "Daily").trim().toLowerCase();
+    const customDays = Number(payload.customDays ?? payload.custom_days ?? 0);
     const type = String(payload.type ?? payload.loan_type ?? "").trim();
     const amount = Number(payload.amount ?? payload.loan_amount ?? 0);
     const repay = Number(payload.repay ?? payload.repay_amount ?? 0);
     const emi = Number(payload.emi ?? 0);
     const tenure = Number(payload.tenure ?? 0);
+    if (!planName) return res.status(400).json({ ok: false, error: "Loan Plan Name is required." });
     if (!type) return res.status(400).json({ ok: false, error: "Loan Type is required." });
+    if (!["daily", "weekly", "monthly", "custom days"].includes(frequency)) return res.status(400).json({ ok: false, error: "Select a valid repayment frequency." });
+    if (frequency === "custom days" && (!Number.isInteger(customDays) || customDays < 1 || customDays > 365)) return res.status(400).json({ ok: false, error: "Custom frequency must be between 1 and 365 days." });
     if (amount < 0 || repay < 0 || emi < 0 || tenure < 0) return res.status(400).json({ ok: false, error: "Loan values cannot be negative." });
 
     const pool = await getPool();
     const result = await pool.request()
       .input("loan_type", sql.NVarChar(200), type)
+      .input("plan_name", sql.NVarChar(150), planName)
+      .input("frequency", sql.NVarChar(20), frequency)
+      .input("custom_days", sql.Int, frequency === "custom days" ? customDays : null)
       .input("loan_amount", sql.Decimal(18, 2), amount)
       .input("repay_amount", sql.Decimal(18, 2), repay)
       .input("emi", sql.Decimal(18, 2), emi)
       .input("tenure", sql.Int, tenure)
       .query(`
-        INSERT INTO dbo.prefix_loans (loan_type, loan_amount, repay_amount, emi, tenure)
-        OUTPUT INSERTED.id, INSERTED.loan_type, INSERTED.loan_amount, INSERTED.repay_amount, INSERTED.emi, INSERTED.tenure, INSERTED.created_at, INSERTED.updated_at
-        VALUES (@loan_type, @loan_amount, @repay_amount, @emi, @tenure);
+        INSERT INTO dbo.prefix_loans (plan_name, frequency, custom_days, loan_type, loan_amount, repay_amount, emi, tenure)
+        OUTPUT INSERTED.id, INSERTED.plan_name, INSERTED.frequency, INSERTED.custom_days, INSERTED.loan_type, INSERTED.loan_amount, INSERTED.repay_amount, INSERTED.emi, INSERTED.tenure, INSERTED.created_at, INSERTED.updated_at
+        VALUES (@plan_name, @frequency, @custom_days, @loan_type, @loan_amount, @repay_amount, @emi, @tenure);
       `);
 
     const row = result.recordset[0];
@@ -605,25 +670,34 @@ app.put("/api/prefix-loans/:id", async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ ok: false, error: "Invalid Prefix Loan ID." });
     const payload = req.body || {};
+    const planName = String(payload.planName ?? payload.plan_name ?? "").trim();
+    const frequency = String(payload.frequency ?? "Daily").trim().toLowerCase();
+    const customDays = Number(payload.customDays ?? payload.custom_days ?? 0);
     const type = String(payload.type ?? payload.loan_type ?? "").trim();
     const amount = Number(payload.amount ?? payload.loan_amount ?? 0);
     const repay = Number(payload.repay ?? payload.repay_amount ?? 0);
     const emi = Number(payload.emi ?? 0);
     const tenure = Number(payload.tenure ?? 0);
+    if (!planName) return res.status(400).json({ ok: false, error: "Loan Plan Name is required." });
     if (!type) return res.status(400).json({ ok: false, error: "Loan Type is required." });
+    if (!["daily", "weekly", "monthly", "custom days"].includes(frequency)) return res.status(400).json({ ok: false, error: "Select a valid repayment frequency." });
+    if (frequency === "custom days" && (!Number.isInteger(customDays) || customDays < 1 || customDays > 365)) return res.status(400).json({ ok: false, error: "Custom frequency must be between 1 and 365 days." });
 
     const pool = await getPool();
     const result = await pool.request()
       .input("id", sql.BigInt, id)
       .input("loan_type", sql.NVarChar(200), type)
+      .input("plan_name", sql.NVarChar(150), planName)
+      .input("frequency", sql.NVarChar(20), frequency)
+      .input("custom_days", sql.Int, frequency === "custom days" ? customDays : null)
       .input("loan_amount", sql.Decimal(18, 2), amount)
       .input("repay_amount", sql.Decimal(18, 2), repay)
       .input("emi", sql.Decimal(18, 2), emi)
       .input("tenure", sql.Int, tenure)
       .query(`
         UPDATE dbo.prefix_loans
-        SET loan_type=@loan_type, loan_amount=@loan_amount, repay_amount=@repay_amount, emi=@emi, tenure=@tenure, updated_at=SYSDATETIME()
-        OUTPUT INSERTED.id, INSERTED.loan_type, INSERTED.loan_amount, INSERTED.repay_amount, INSERTED.emi, INSERTED.tenure, INSERTED.created_at, INSERTED.updated_at
+        SET plan_name=@plan_name, frequency=@frequency, custom_days=@custom_days, loan_type=@loan_type, loan_amount=@loan_amount, repay_amount=@repay_amount, emi=@emi, tenure=@tenure, updated_at=SYSDATETIME()
+        OUTPUT INSERTED.id, INSERTED.plan_name, INSERTED.frequency, INSERTED.custom_days, INSERTED.loan_type, INSERTED.loan_amount, INSERTED.repay_amount, INSERTED.emi, INSERTED.tenure, INSERTED.created_at, INSERTED.updated_at
         WHERE id=@id;
       `);
     if (!result.recordset.length) return res.status(404).json({ ok: false, error: "Prefix Loan not found." });
@@ -673,14 +747,23 @@ app.get("/api/bootstrap", async (req, res) => {
     await Promise.all(tables.map(async meta => {
       try {
         const request = pool.request();
-        const query = (meta.key === "la_add_loans" && !isAdmin(user))
+        const query = (meta.key === "gf_profiles" && !isAdmin(user))
+          ? `SELECT p.* FROM dbo.profiles AS p
+             WHERE EXISTS (
+               SELECT 1 FROM dbo.added_loans AS l
+               WHERE TRY_CONVERT(INT, l.applicant) = p.profile_id
+                 AND (l.assigned_executive_id = @executive_id OR l.executive2_id = @executive_id
+                      OR l.executive3_id = @executive_id
+                      OR LOWER(LTRIM(RTRIM(ISNULL(l.executive, N'')))) = LOWER(LTRIM(RTRIM(@executive_name))))
+             );`
+          : (meta.key === "la_add_loans" && !isAdmin(user))
           ? `SELECT * FROM dbo.${meta.table}
              WHERE assigned_executive_id = @executive_id
                 OR executive2_id = @executive_id
                 OR executive3_id = @executive_id
                 OR LOWER(LTRIM(RTRIM(ISNULL(executive, N'')))) = LOWER(LTRIM(RTRIM(@executive_name)));`
           : `SELECT * FROM dbo.${meta.table};`;
-        if (meta.key === "la_add_loans" && !isAdmin(user)) {
+        if ((meta.key === "la_add_loans" || meta.key === "gf_profiles") && !isAdmin(user)) {
           request.input("executive_id", sql.Int, user.id);
           request.input("executive_name", sql.NVarChar(200), user.name);
         }
@@ -696,6 +779,41 @@ app.get("/api/bootstrap", async (req, res) => {
         }
       } catch (tableError) {
         console.warn(`Bootstrap skipped table dbo.${meta.table}:`, tableError.message);
+        if (meta.key === "la_wallet") {
+          try {
+            const request = pool.request()
+              .input("is_admin", sql.Bit, isAdmin(user) ? 1 : 0)
+              .input("executive_id", sql.Int, Number(user.id));
+            const result = await request.query(`
+              ;WITH Collected AS (
+                SELECT received_by AS executive_id,
+                       SUM(ISNULL(emi_amount, 0) + ISNULL(penalty_amount, 0) - ISNULL(discount_amount, 0)) AS collected
+                FROM dbo.tb_loan_payment_receipt
+                GROUP BY received_by
+              ), Submitted AS (
+                SELECT t.from_ac AS executive_id, SUM(t.amount) AS submitted
+                FROM dbo.transaction_tb AS t
+                INNER JOIN dbo.executives AS target ON target.executive_id = t.to_ac
+                WHERE t.from_loan IS NULL
+                  AND LOWER(LTRIM(RTRIM(ISNULL(target.role, N'')))) IN (N'admin', N'superadmin')
+                GROUP BY t.from_ac
+              )
+              SELECT e.full_name AS name,
+                     ISNULL(c.collected, 0) AS collected,
+                     ISNULL(s.submitted, 0) AS submitted
+              FROM dbo.executives AS e
+              LEFT JOIN Collected AS c ON c.executive_id = e.executive_id
+              LEFT JOIN Submitted AS s ON s.executive_id = e.executive_id
+              WHERE @is_admin = 1 OR e.executive_id = @executive_id;
+            `);
+            out[meta.key] = Object.fromEntries(result.recordset.map(row => [row.name, {
+              collected: Number(row.collected || 0),
+              submitted: Number(row.submitted || 0)
+            }]));
+          } catch (walletError) {
+            console.warn("Dashboard wallet fallback could not be built:", walletError.message);
+          }
+        }
       }
     }));
 
@@ -712,24 +830,37 @@ app.get("/api/profiles", async (req, res) => {
     const user = await requireUser(req, res, pool);
     if (!user) return;
     const columnMap = await getProfileColumnMap();
-    const result = await pool.request().query(`
-      SELECT profile_id,
-             ${columnMap.nameColumn},
-             age,
-             ${columnMap.phoneColumn},
-             ${columnMap.emailColumn},
-             address,
-             ${columnMap.workColumn},
-             ${columnMap.workPlaceColumn},
-             ${columnMap.officePhoneColumn},
-             ${columnMap.aadhaarColumn},
-             ${columnMap.panColumn},
-             ${columnMap.aadhaarProofColumn},
-             ${columnMap.panProofColumn},
-             ${columnMap.selfImageColumn},
-             ${columnMap.otherContactsColumn}, payer_location, other_document
-      FROM dbo.profiles
-      ORDER BY profile_id;
+    const profileRequest = pool.request()
+      .input("is_admin", sql.Bit, isAdmin(user) ? 1 : 0)
+      .input("executive_id", sql.Int, Number(user.id))
+      .input("executive_name", sql.NVarChar(200), user.name || "");
+    const result = await profileRequest.query(`
+      SELECT p.profile_id,
+             p.${columnMap.nameColumn} AS name,
+             ${columnMap.dateOfBirthColumn ? `p.${columnMap.dateOfBirthColumn}` : "CAST(NULL AS DATE)"} AS date_of_birth,
+             p.age,
+             p.${columnMap.phoneColumn} AS phone,
+             p.${columnMap.emailColumn} AS email,
+             p.address,
+             p.route_name,
+             p.${columnMap.workColumn} AS work,
+             p.${columnMap.workPlaceColumn} AS work_place,
+             p.${columnMap.officePhoneColumn} AS office_phone,
+             p.${columnMap.aadhaarColumn} AS aadhaar,
+             p.${columnMap.panColumn} AS pan,
+             p.${columnMap.aadhaarProofColumn} AS aadhaar_proof,
+             p.${columnMap.panProofColumn} AS pan_proof,
+             p.${columnMap.selfImageColumn} AS self_image,
+             p.${columnMap.otherContactsColumn} AS other_contacts, p.payer_location, p.other_document
+      FROM dbo.profiles AS p
+      WHERE @is_admin = 1 OR EXISTS (
+        SELECT 1 FROM dbo.added_loans AS l
+        WHERE TRY_CONVERT(INT, l.applicant) = p.profile_id
+          AND (l.assigned_executive_id = @executive_id OR l.executive2_id = @executive_id
+               OR l.executive3_id = @executive_id
+               OR LOWER(LTRIM(RTRIM(ISNULL(l.executive, N'')))) = LOWER(LTRIM(RTRIM(@executive_name))))
+      )
+      ORDER BY p.profile_id;
     `);
 
     const rows = result.recordset.map(normalizeProfileRow);
@@ -777,10 +908,12 @@ app.post("/api/profiles", async (req, res) => {
     const profile = {
       id: profileId,
       name: String(payload.name || "").trim(),
+      dateOfBirth: String(payload.dateOfBirth || "").trim(),
       age: Number(payload.age || 0),
       phone: String(payload.phone || "").trim(),
       email: String(payload.email || "").trim(),
       address: String(payload.address || "").trim(),
+      routeName: String(payload.routeName || "").trim(),
       work: String(payload.work || "").trim(),
       workPlace: String(payload.workPlace || "").trim(),
       officePhone: String(payload.officePhone || "").trim(),
@@ -818,12 +951,16 @@ app.post("/api/profiles", async (req, res) => {
     const request = pool.request()
       .input("age", sql.Int, Number.isFinite(profile.age) ? profile.age : 0)
       .input("address", sql.NVarChar(500), profile.address)
+      .input("route_name", sql.NVarChar(150), profile.routeName)
       .input("aadhaar_proof", sql.NVarChar(sql.MAX), JSON.stringify(profile.aadhaarProof))
       .input("pan_proof", sql.NVarChar(sql.MAX), JSON.stringify(profile.panProof))
       .input("self_image", sql.NVarChar(sql.MAX), JSON.stringify(profile.selfImage))
       .input("other_contacts", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherContacts))
       .input("payer_location", sql.NVarChar(20), profile.payerLocation)
       .input("other_document", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherDocument));
+    if (columnMap.dateOfBirthColumn) {
+      request.input("date_of_birth", sql.Date, profile.dateOfBirth ? new Date(`${profile.dateOfBirth}T00:00:00.000Z`) : null);
+    }
 
     if (columnMap.nameColumn === "name") {
       request.input("name", sql.NVarChar(200), profile.name);
@@ -871,6 +1008,7 @@ app.post("/api/profiles", async (req, res) => {
       columnMap.phoneColumn,
       columnMap.emailColumn,
       "address",
+      "route_name",
       columnMap.workColumn,
       "work_place",
       "office_phone",
@@ -885,10 +1023,26 @@ app.post("/api/profiles", async (req, res) => {
       "created_at",
       "updated_at"
     ];
+    if (columnMap.dateOfBirthColumn) insertColumns.splice(3, 0, columnMap.dateOfBirthColumn);
+    const insertValues = [
+      `@${columnMap.nameColumn === "name" ? "name" : "full_name"}`,
+      "@age",
+      `@${columnMap.phoneColumn === "phone" ? "phone" : "phone_number"}`,
+      `@${columnMap.emailColumn === "email" ? "email" : "email_address"}`,
+      "@address",
+      "@route_name",
+      `@${columnMap.workColumn === "work" ? "work" : "work_title"}`,
+      "@work_place", "@office_phone",
+      `@${columnMap.aadhaarColumn === "aadhaar" ? "aadhaar" : "aadhaar_number"}`,
+      `@${columnMap.panColumn === "pan" ? "pan" : "pan_number"}`,
+      "@aadhaar_proof", "@pan_proof", "@self_image", "@other_contacts", "@payer_location", "@other_document",
+      "SYSDATETIME()", "SYSDATETIME()"
+    ];
+    if (columnMap.dateOfBirthColumn) insertValues.splice(2, 0, "@date_of_birth");
 
     await request.query(`
       INSERT INTO dbo.profiles (${insertColumns.filter(col => col !== "profile_id").join(", ")})
-      VALUES (@${columnMap.nameColumn === "name" ? "name" : "full_name"}, @age, @${columnMap.phoneColumn === "phone" ? "phone" : "phone_number"}, @${columnMap.emailColumn === "email" ? "email" : "email_address"}, @address, @${columnMap.workColumn === "work" ? "work" : "work_title"}, @work_place, @office_phone, @${columnMap.aadhaarColumn === "aadhaar" ? "aadhaar" : "aadhaar_number"}, @${columnMap.panColumn === "pan" ? "pan" : "pan_number"}, @aadhaar_proof, @pan_proof, @self_image, @other_contacts, @payer_location, @other_document, SYSDATETIME(), SYSDATETIME());
+      VALUES (${insertValues.join(", ")});
     `);
 
     res.json({ ok: true, profile: profile });
@@ -912,10 +1066,12 @@ app.put("/api/profiles/:id", async (req, res) => {
     const profile = {
       id: profileId,
       name: String(payload.name || "").trim(),
+      dateOfBirth: String(payload.dateOfBirth || "").trim(),
       age: Number(payload.age || 0),
       phone: String(payload.phone || "").trim(),
       email: String(payload.email || "").trim(),
       address: String(payload.address || "").trim(),
+      routeName: String(payload.routeName || "").trim(),
       work: String(payload.work || "").trim(),
       workPlace: String(payload.workPlace || "").trim(),
       officePhone: String(payload.officePhone || "").trim(),
@@ -953,12 +1109,16 @@ app.put("/api/profiles/:id", async (req, res) => {
     const request = pool.request()
       .input("age", sql.Int, Number.isFinite(profile.age) ? profile.age : 0)
       .input("address", sql.NVarChar(500), profile.address)
+      .input("route_name", sql.NVarChar(150), profile.routeName)
       .input("aadhaar_proof", sql.NVarChar(sql.MAX), JSON.stringify(profile.aadhaarProof))
       .input("pan_proof", sql.NVarChar(sql.MAX), JSON.stringify(profile.panProof))
       .input("self_image", sql.NVarChar(sql.MAX), JSON.stringify(profile.selfImage))
       .input("other_contacts", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherContacts))
       .input("payer_location", sql.NVarChar(20), profile.payerLocation)
       .input("other_document", sql.NVarChar(sql.MAX), JSON.stringify(profile.otherDocument));
+    if (columnMap.dateOfBirthColumn) {
+      request.input("date_of_birth", sql.Date, profile.dateOfBirth ? new Date(`${profile.dateOfBirth}T00:00:00.000Z`) : null);
+    }
 
     if (columnMap.nameColumn === "name") {
       request.input("name", sql.NVarChar(200), profile.name);
@@ -1005,6 +1165,7 @@ app.put("/api/profiles/:id", async (req, res) => {
       `${columnMap.phoneColumn} = @${columnMap.phoneColumn === "phone" ? "phone" : "phone_number"}`,
       `${columnMap.emailColumn} = @${columnMap.emailColumn === "email" ? "email" : "email_address"}`,
       `address = @address`,
+      `route_name = @route_name`,
       `${columnMap.workColumn} = @${columnMap.workColumn === "work" ? "work" : "work_title"}`,
       `work_place = @work_place`,
       `office_phone = @office_phone`,
@@ -1018,6 +1179,7 @@ app.put("/api/profiles/:id", async (req, res) => {
       `other_document = @other_document`,
       `updated_at = SYSDATETIME()`
     ];
+    if (columnMap.dateOfBirthColumn) setClauses.push(`${columnMap.dateOfBirthColumn} = @date_of_birth`);
 
     request.input("profile_id", sql.Int, toDatabaseProfileId(profileId));
 
@@ -1064,7 +1226,7 @@ app.get("/api/loans", async (req, res) => {
       filter = "WHERE assigned_executive_id = @assigned_executive_id OR executive2_id = @assigned_executive_id OR executive3_id = @assigned_executive_id OR LOWER(LTRIM(RTRIM(executive))) = LOWER(LTRIM(RTRIM(@assigned_executive)))";
     }
     const result = await request.query(`
-      SELECT loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, file_charge, repay_amount, penalty_fee, tenure, emi, remarks,
+      SELECT loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, file_charge, disbursement_mode, disbursement_account_id, repay_amount, penalty_fee, tenure, emi, remarks,
              start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at
       FROM dbo.added_loans
       ${filter}
@@ -1109,6 +1271,8 @@ app.post("/api/loans", async (req, res) => {
       loanType: payload.loanType || "",
       remarks: String(payload.remarks || "").trim(),
       loanAmount: Number(payload.loanAmount || 0),
+      disbursementMode: String(payload.disbursementMode || "").trim(),
+      disbursementAccountId: Number(payload.disbursementAccountId || 0),
       fileCharge: Math.max(0, Number(payload.fileCharge ?? 0)),
       repayAmount: Number(payload.repayAmount || 0),
       penaltyFee: Math.max(0, Number(payload.penaltyFee ?? 0)),
@@ -1172,6 +1336,18 @@ app.post("/api/loans", async (req, res) => {
     if (!assignedExecutiveId) {
       return res.status(400).json({ ok: false, error: "A valid active account is required for the assigned executive." });
     }
+    if (!["Cash", "Bank", "UPI"].includes(loan.disbursementMode)) {
+      return res.status(400).json({ ok: false, error: "Select Cash, Bank or UPI as the disbursement mode." });
+    }
+    if (!Number.isInteger(loan.disbursementAccountId) || loan.disbursementAccountId <= 0) {
+      return res.status(400).json({ ok: false, error: "Select the account from which the loan will be disbursed." });
+    }
+    const disbursementAccount = await pool.request()
+      .input("account_id", sql.Int, loan.disbursementAccountId)
+      .query(`SELECT TOP 1 executive_id FROM dbo.executives WHERE executive_id=@account_id AND LOWER(LTRIM(RTRIM(ISNULL(status,N'Active'))))=N'active';`);
+    if (!disbursementAccount.recordset.length) {
+      return res.status(400).json({ ok: false, error: "The selected disbursement account is not active." });
+    }
     const optionalExecutiveIds = [payload.executive2Id, payload.executive3Id].map(v => v === null || v === undefined || v === "" ? null : Number(v));
     if (optionalExecutiveIds.some(v => v !== null && (!Number.isInteger(v) || v <= 0)) || optionalExecutiveIds.filter(v => v !== null).includes(assignedExecutiveId) || (optionalExecutiveIds[0] && optionalExecutiveIds[0] === optionalExecutiveIds[1])) {
       return res.status(400).json({ ok: false, error: "Select different executives for Executive 1, 2 and 3." });
@@ -1196,6 +1372,8 @@ app.post("/api/loans", async (req, res) => {
         .input("remarks", sql.NVarChar(2000), loan.remarks)
         .input("loan_amount", sql.Decimal(18, 2), loan.loanAmount)
         .input("file_charge", sql.Decimal(18, 2), loan.fileCharge)
+        .input("disbursement_mode", sql.NVarChar(10), loan.disbursementMode)
+        .input("disbursement_account_id", sql.Int, loan.disbursementAccountId)
         .input("repay_amount", sql.Decimal(18, 2), loan.repayAmount)
         .input("penalty_fee", sql.Decimal(18, 2), loan.penaltyFee)
         .input("tenure", sql.Int, loan.tenure)
@@ -1210,9 +1388,9 @@ app.post("/api/loans", async (req, res) => {
         .input("saved_at", sql.DateTime2, loan.savedAt || new Date())
         .query(`
           INSERT INTO dbo.added_loans
-            (loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, file_charge, repay_amount, penalty_fee, tenure, emi, start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at, remarks, created_at, updated_at)
+            (loan_id, applicant, guarantor1, guarantor2, prefix_loan_id, loan_type, loan_amount, file_charge, disbursement_mode, disbursement_account_id, repay_amount, penalty_fee, tenure, emi, start_date, end_date, executive, assigned_executive_id, executive2_id, executive3_id, loan_status, saved_at, remarks, created_at, updated_at)
           VALUES
-            (@loan_id, @applicant, @guarantor1, @guarantor2, @prefix_loan_id, @loan_type, @loan_amount, @file_charge, @repay_amount, @penalty_fee, @tenure, @emi, @start_date, @end_date, @executive, @assigned_executive_id, @executive2_id, @executive3_id, @status, @saved_at, @remarks, SYSDATETIME(), SYSDATETIME());
+            (@loan_id, @applicant, @guarantor1, @guarantor2, @prefix_loan_id, @loan_type, @loan_amount, @file_charge, @disbursement_mode, @disbursement_account_id, @repay_amount, @penalty_fee, @tenure, @emi, @start_date, @end_date, @executive, @assigned_executive_id, @executive2_id, @executive3_id, @status, @saved_at, @remarks, SYSDATETIME(), SYSDATETIME());
         `);
 
       await tx.commit();
@@ -1242,19 +1420,32 @@ app.post("/api/loans/:id/approve", async (req, res) => {
     try {
       const result = await new sql.Request(tx)
         .input("loan_id", sql.NVarChar(50), loanId)
-        .query(`SELECT TOP 1 loan_id, loan_amount, file_charge, repay_amount, tenure, emi, start_date FROM dbo.added_loans WITH (UPDLOCK, HOLDLOCK) WHERE loan_id=@loan_id AND loan_status=N'Pending';`);
+        .query(`SELECT TOP 1 loan_id, loan_amount, file_charge, repay_amount, tenure, emi, start_date, disbursement_mode, disbursement_account_id, assigned_executive_id FROM dbo.added_loans WITH (UPDLOCK, HOLDLOCK) WHERE loan_id=@loan_id AND loan_status=N'Pending';`);
       const loan = result.recordset[0];
       if (!loan) { await tx.rollback(); return res.status(404).json({ ok: false, error: "Pending loan not found." }); }
       if (!isSuperAdmin(user) && Number(loan.loan_amount) > 30000) {
         await tx.rollback();
         return res.status(403).json({ ok: false, error: "Loans over ₹30,000 require Super Admin approval." });
       }
+      const disbursementAccountId = Number(loan.disbursement_account_id || loan.assigned_executive_id || 0);
+      if (!disbursementAccountId || !["Cash", "Bank", "UPI"].includes(String(loan.disbursement_mode || "Cash"))) {
+        await tx.rollback();
+        return res.status(400).json({ ok: false, error: "Loan disbursement mode or source account is missing. Edit the loan and select both before approval." });
+      }
+      const activeDisbursementAccount = await new sql.Request(tx)
+        .input("account_id", sql.Int, disbursementAccountId)
+        .query(`SELECT TOP 1 executive_id FROM dbo.executives WHERE executive_id=@account_id AND LOWER(LTRIM(RTRIM(ISNULL(status,N'Active'))))=N'active';`);
+      if (!activeDisbursementAccount.recordset.length) {
+        await tx.rollback();
+        return res.status(400).json({ ok: false, error: "Selected disbursement account is no longer active." });
+      }
       await new sql.Request(tx)
-        .input("from_ac", sql.Int, Number(user.id))
+        .input("from_ac", sql.Int, disbursementAccountId)
         .input("to_loan", sql.NVarChar(50), loanId)
         .input("amount", sql.Decimal(18, 2), Number(loan.loan_amount) - Number(loan.file_charge || 0))
         .input("loan_credit_amount", sql.Decimal(18, 2), Number(loan.loan_amount))
-        .query(`INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, loan_credit_amount, remark) VALUES (CAST(SYSDATETIME() AS date), @from_ac, NULL, NULL, @to_loan, @amount, @loan_credit_amount, N'Loan disbursed');`);
+        .input("disbursement_mode", sql.NVarChar(10), String(loan.disbursement_mode || "Cash"))
+        .query(`INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, loan_credit_amount, remark) VALUES (CAST(SYSDATETIME() AS date), @from_ac, NULL, NULL, @to_loan, @amount, @loan_credit_amount, N'Loan disbursed via ' + @disbursement_mode);`);
       await new sql.Request(tx)
         .input("loan_id", sql.NVarChar(50), loanId)
         .input("start_date", sql.Date, loan.start_date)
@@ -1293,6 +1484,8 @@ app.put("/api/loans/:id", async (req, res) => {
       loanType: payload.loanType || "",
       remarks: String(payload.remarks || "").trim(),
       loanAmount: Number(payload.loanAmount || 0),
+      disbursementMode: String(payload.disbursementMode || "").trim(),
+      disbursementAccountId: Number(payload.disbursementAccountId || 0),
       fileCharge: Math.max(0, Number(payload.fileCharge ?? 0)),
       repayAmount: Number(payload.repayAmount || 0),
       penaltyFee: Math.max(0, Number(payload.penaltyFee ?? 0)),
@@ -1305,7 +1498,20 @@ app.put("/api/loans/:id", async (req, res) => {
       savedAt: payload.savedAt || new Date().toISOString()
     };
 
+    if (!["Cash", "Bank", "UPI"].includes(loan.disbursementMode)) {
+      return res.status(400).json({ ok: false, error: "Select Cash, Bank or UPI as the disbursement mode." });
+    }
+    if (!Number.isInteger(loan.disbursementAccountId) || loan.disbursementAccountId <= 0) {
+      return res.status(400).json({ ok: false, error: "Select the account from which the loan will be disbursed." });
+    }
+
     const pool = await getPool();
+    const disbursementAccount = await pool.request()
+      .input("account_id", sql.Int, loan.disbursementAccountId)
+      .query(`SELECT TOP 1 executive_id FROM dbo.executives WHERE executive_id=@account_id AND LOWER(LTRIM(RTRIM(ISNULL(status,N'Active'))))=N'active';`);
+    if (!disbursementAccount.recordset.length) {
+      return res.status(400).json({ ok: false, error: "The selected disbursement account is not active." });
+    }
     await pool.request()
       .input("loan_id", sql.NVarChar(50), loanId)
       .input("applicant", sql.Int, loan.applicant ?? null)
@@ -1316,6 +1522,8 @@ app.put("/api/loans/:id", async (req, res) => {
       .input("remarks", sql.NVarChar(2000), loan.remarks)
       .input("loan_amount", sql.Decimal(18, 2), loan.loanAmount)
       .input("file_charge", sql.Decimal(18, 2), loan.fileCharge)
+      .input("disbursement_mode", sql.NVarChar(10), loan.disbursementMode)
+      .input("disbursement_account_id", sql.Int, loan.disbursementAccountId)
       .input("repay_amount", sql.Decimal(18, 2), loan.repayAmount)
       .input("penalty_fee", sql.Decimal(18, 2), loan.penaltyFee)
       .input("tenure", sql.Int, loan.tenure)
@@ -1337,6 +1545,8 @@ app.put("/api/loans/:id", async (req, res) => {
             remarks = @remarks,
             loan_amount = @loan_amount,
             file_charge = @file_charge,
+            disbursement_mode = @disbursement_mode,
+            disbursement_account_id = @disbursement_account_id,
             repay_amount = @repay_amount,
             penalty_fee = @penalty_fee,
             tenure = @tenure,
@@ -1795,9 +2005,19 @@ app.get("/api/payments/due-today", async (req, res) => {
         ORDER BY l.loan_id;
       `);
     const due = [];
+    let todayDue = 0;
+    let todayDueCount = 0;
+    let serverDate = null;
+    const profileColumns = await getProfileColumnMap();
     for (const item of loansResult.recordset) {
       const executiveId = Number(item.assigned_executive_id || user.id);
       const context = await getLoanPaymentContext(pool, item.loan_id, executiveId);
+      serverDate = serverDate || context.serverDate;
+      const scheduledToday = context.rows.find(row => row.payment_date === context.serverDate);
+      if (scheduledToday && !["Cancelled", "Closed"].includes(String(scheduledToday.status || ""))) {
+        todayDue += Math.max(0, Number(scheduledToday.paying_amount || 0)) + Math.max(0, Number(scheduledToday.penalty_amount || 0));
+        todayDueCount += 1;
+      }
       const payment = context.current;
       if (!payment) continue;
       const unpaid = Math.max(0, Number(payment.paying_amount || 0) - Number(payment.receiving_amount || 0));
@@ -1805,11 +2025,11 @@ app.get("/api/payments/due-today", async (req, res) => {
       const amountDue = unpaid + penalty;
       if (amountDue <= 0) continue;
       const profile = await pool.request().input("profile_id", sql.Int, Number(item.applicant)).query(`
-        SELECT TOP 1 name FROM dbo.profiles WHERE profile_id = @profile_id;
+        SELECT TOP 1 ${profileColumns.nameColumn} AS customer_name FROM dbo.profiles WHERE profile_id = @profile_id;
       `);
       due.push({
         loanId: item.loan_id,
-        customerName: profile.recordset[0]?.name || "Customer",
+        customerName: profile.recordset[0]?.customer_name || "Customer",
         dueDate: payment.payment_date,
         amountDue,
         installmentDue: unpaid,
@@ -1818,7 +2038,70 @@ app.get("/api/payments/due-today", async (req, res) => {
       });
     }
     const today = await pool.request().query(`SELECT CONVERT(char(10), CAST(SYSDATETIME() AS date), 23) AS server_date;`);
-    res.json({ ok: true, date: today.recordset[0].server_date, data: due });
+    serverDate = today.recordset[0].server_date;
+    const collectedResult = await pool.request()
+      .input("is_admin", sql.Bit, isAdmin(user) ? 1 : 0)
+      .input("executive_id", sql.Int, Number(user.id))
+      .query(`
+        SELECT COUNT_BIG(*) AS collection_count,
+               ISNULL(SUM(t.amount), 0) AS amount_collected
+        FROM dbo.transaction_tb t
+        LEFT JOIN dbo.added_loans l ON l.loan_id = t.from_loan
+        WHERE t.[date] = CAST(SYSDATETIME() AS date)
+          AND t.from_loan IS NOT NULL
+          AND (@is_admin = 1 OR l.assigned_executive_id = @executive_id
+               OR l.executive2_id = @executive_id OR l.executive3_id = @executive_id
+               OR t.to_ac = @executive_id);
+      `);
+    const breakdownResult = await pool.request()
+      .input("is_admin", sql.Bit, isAdmin(user) ? 1 : 0)
+      .input("executive_id", sql.Int, Number(user.id))
+      .query(`
+        SELECT ISNULL(SUM(r.emi_amount), 0) AS emi_collected,
+               ISNULL(SUM(r.penalty_amount), 0) AS penalty_collected
+        FROM dbo.tb_loan_payment_receipt r
+        LEFT JOIN dbo.added_loans l ON l.loan_id = r.loan_id
+        WHERE r.receipt_date = CAST(SYSDATETIME() AS date)
+          AND (@is_admin = 1 OR l.assigned_executive_id = @executive_id
+               OR l.executive2_id = @executive_id OR l.executive3_id = @executive_id
+               OR r.received_by = @executive_id);
+      `);
+    const receiptDetailsResult = await pool.request()
+      .input("is_admin", sql.Bit, isAdmin(user) ? 1 : 0)
+      .input("executive_id", sql.Int, Number(user.id))
+      .query(`
+        SELECT r.receipt_id, r.loan_id, p.${profileColumns.nameColumn} AS customer_name,
+               r.emi_amount, r.penalty_amount, r.discount_amount,
+               r.receipt_date, r.created_at, r.received_by, e.full_name AS received_by_name
+        FROM dbo.tb_loan_payment_receipt r
+        LEFT JOIN dbo.added_loans l ON l.loan_id = r.loan_id
+        LEFT JOIN dbo.profiles p ON p.profile_id = l.applicant
+        LEFT JOIN dbo.executives e ON e.executive_id = r.received_by
+        WHERE r.receipt_date = CAST(SYSDATETIME() AS date)
+          AND (@is_admin = 1 OR l.assigned_executive_id = @executive_id
+               OR l.executive2_id = @executive_id OR l.executive3_id = @executive_id
+               OR r.received_by = @executive_id)
+        ORDER BY r.receipt_id DESC;
+      `);
+    const todayPending = due.reduce((total, item) => total + Number(item.amountDue || 0), 0);
+    const penaltyDue = due.reduce((total, item) => total + Number(item.penaltyDue || 0), 0);
+    res.json({
+      ok: true,
+      date: serverDate,
+      data: due,
+      summary: {
+        todayDue,
+        todayDueCount,
+        todayCollected: Number(breakdownResult.recordset[0]?.emi_collected || 0) + Number(breakdownResult.recordset[0]?.penalty_collected || 0) || Number(collectedResult.recordset[0]?.amount_collected || 0),
+        todayCollectedCount: receiptDetailsResult.recordset.length || Number(collectedResult.recordset[0]?.collection_count || 0),
+        emiCollected: Number(breakdownResult.recordset[0]?.emi_collected || 0),
+        penaltyCollected: Number(breakdownResult.recordset[0]?.penalty_collected || 0),
+        penaltyDue,
+        receipts: receiptDetailsResult.recordset,
+        todayPending,
+        todayPendingCount: due.length
+      }
+    });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
@@ -1838,7 +2121,8 @@ app.get("/api/payments/loan/:id", async (req, res) => {
       const assigned = await pool.request()
         .input("loan_id", sql.NVarChar(50), loanId)
         .input("executive_id", sql.Int, Number(user.id))
-        .query(`SELECT TOP 1 loan_id FROM dbo.added_loans WHERE loan_id=@loan_id AND (assigned_executive_id=@executive_id OR executive2_id=@executive_id OR executive3_id=@executive_id);`);
+        .input("executive_name", sql.NVarChar(200), user.name || "")
+        .query(`SELECT TOP 1 loan_id FROM dbo.added_loans WHERE loan_id=@loan_id AND (assigned_executive_id=@executive_id OR executive2_id=@executive_id OR executive3_id=@executive_id OR LOWER(LTRIM(RTRIM(ISNULL(executive, N''))))=LOWER(LTRIM(RTRIM(@executive_name))));`);
       if (!assigned.recordset.length) return res.status(403).json({ok:false,error:"This loan is not assigned to you."});
     }
     const context = await getLoanPaymentContext(pool, loanId, createdBy);
@@ -2005,6 +2289,19 @@ app.post("/api/payments", async (req, res) => {
           .query(`
             INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, remark)
             VALUES (CAST(SYSDATETIME() AS date), NULL, @to_ac, @from_loan, NULL, @amount, @remark);
+          `);
+        await new sql.Request(tx)
+          .input("payment_id", sql.BigInt, Number(row.payment_id))
+          .input("loan_id", sql.NVarChar(50), loanId)
+          .input("emi_amount", sql.Decimal(18, 2), receivingNow)
+          .input("penalty_amount", sql.Decimal(18, 2), penaltyPayment)
+          .input("discount_amount", sql.Decimal(18, 2), discount)
+          .input("received_by", sql.Int, executiveId)
+          .query(`
+            INSERT INTO dbo.tb_loan_payment_receipt
+              (payment_id, loan_id, receipt_date, emi_amount, penalty_amount, discount_amount, received_by)
+            VALUES
+              (@payment_id, @loan_id, CAST(SYSDATETIME() AS date), @emi_amount, @penalty_amount, @discount_amount, @received_by);
           `);
       }
 
@@ -2181,9 +2478,16 @@ app.get("/api/executives", async (req, res) => {
     const user = await requireUser(req, res, pool);
     if (!user || !isAdmin(user)) { if (user) res.status(403).json({ok:false,error:"Only Admin can manage executives."}); return; }
     const result = await pool.request().query(`
-      SELECT executive_id, executive_code, full_name, phone_number, email_address, username, password_value, joining_date, status, role, photo
-      FROM dbo.executives
-      ORDER BY executive_id;
+      SELECT e.executive_id, e.executive_code, e.full_name, e.phone_number, e.email_address, e.username, e.password_value, e.joining_date, e.status, e.role, e.photo,
+             last_login.login_time AS last_login_time, last_login.device AS last_login_device, last_login.ip_address AS last_login_ip
+      FROM dbo.executives e
+      OUTER APPLY (
+        SELECT TOP 1 login_time, device, ip_address
+        FROM dbo.executive_login_audit a
+        WHERE a.executive_id = e.executive_id
+        ORDER BY a.login_time DESC, a.login_id DESC
+      ) last_login
+      ORDER BY e.executive_id;
     `);
     res.json({ ok: true, data: result.recordset.map(normalizeExecutiveRow) });
   } catch (e) {
@@ -2284,6 +2588,9 @@ app.put("/api/executives/:id", async (req, res) => {
     if (currentRole.toLowerCase() === "superadmin" && !isSuperAdmin(user)) {
       return res.status(403).json({ ok: false, error: "Only a Super Admin can edit a Super Admin account." });
     }
+    if (Number(current.executive_id) === Number(user.id) && isSuperAdmin(user) && String(payload.status || current.status).trim().toLowerCase() !== "active") {
+      return res.status(403).json({ ok: false, error: "A Super Admin cannot inactivate their own account." });
+    }
     // NRE/Family is permanent after creation; Edit cannot convert a normal executive into Family.
     if (currentRole.toLowerCase() === "nre" && String(payload.role || "NRE").trim().toLowerCase() !== "nre") {
       return res.status(400).json({ok:false,error:"Family/NRE records cannot be converted to Executive or Admin."});
@@ -2356,6 +2663,17 @@ app.delete("/api/executives/:id", async (req, res) => {
     const pool = await getPool();
     const user = await requireUser(req, res, pool);
     if (!user || !isAdmin(user)) { if (user) res.status(403).json({ok:false,error:"Only Admin can manage executives."}); return; }
+    const target = await pool.request()
+      .input("executive_code", sql.NVarChar(20), String(id).trim())
+      .query(`SELECT TOP 1 executive_id, role FROM dbo.executives WHERE executive_code = @executive_code OR CAST(executive_id AS nvarchar(20)) = @executive_code;`);
+    const executive = target.recordset[0];
+    if (!executive) return res.status(404).json({ ok: false, error: "Executive not found." });
+    if (String(executive.role || "").trim().toLowerCase() === "superadmin" && !isSuperAdmin(user)) {
+      return res.status(403).json({ ok: false, error: "An Admin cannot inactivate a Super Admin account." });
+    }
+    if (Number(executive.executive_id) === Number(user.id) && isSuperAdmin(user)) {
+      return res.status(403).json({ ok: false, error: "A Super Admin cannot inactivate their own account." });
+    }
     const result = await pool.request()
       .input("executive_code", sql.NVarChar(20), String(id).trim())
       .query(`
@@ -2435,6 +2753,20 @@ app.get("/api/profile-file/:profileId/:field", async (req, res) => {
     const pool = await getPool();
     const user = await requireUser(req, res, pool);
     if (!user) return;
+    if (!isAdmin(user)) {
+      const access = await pool.request()
+        .input("profile_id", sql.Int, toDatabaseProfileId(profileId))
+        .input("executive_id", sql.Int, Number(user.id))
+        .input("executive_name", sql.NVarChar(200), user.name || "")
+        .query(`
+          SELECT TOP 1 l.loan_id FROM dbo.added_loans AS l
+          WHERE TRY_CONVERT(INT, l.applicant) = @profile_id
+            AND (l.assigned_executive_id = @executive_id OR l.executive2_id = @executive_id
+                 OR l.executive3_id = @executive_id
+                 OR LOWER(LTRIM(RTRIM(ISNULL(l.executive, N'')))) = LOWER(LTRIM(RTRIM(@executive_name))));
+        `);
+      if (!access.recordset.length) return res.status(403).json({ error: "This customer is not assigned to you." });
+    }
 
     let result = await pool.request()
       .input("profile_id", sql.Int, toDatabaseProfileId(profileId))

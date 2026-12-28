@@ -46,6 +46,9 @@ function normalizeExecutiveRow(row = {}) {
     joining: joining ? new Date(joining).toISOString().slice(0, 10) : "",
     status,
     role: String(row.role ?? row.Role ?? "Executive").trim() || "Executive",
+    last_login_time: row.last_login_time ?? null,
+    last_login_device: row.last_login_device ?? null,
+    last_login_ip: row.last_login_ip ?? null,
     photo: row.photo ?? row.self_image ?? row.photo_data ?? null
   };
 }
@@ -82,6 +85,8 @@ function normalizeProfileList(list = []) {
   return list.map(item => ({
     ...item,
     id: String(item.id ?? item.profile_id ?? ""),
+dateOfBirth: item.dateOfBirth ?? item.date_of_birth ?? item.dob ?? "",
+    routeName: item.routeName ?? item.route_name ?? "",
     workPlace: item.workPlace ?? item.work_place ?? "",
     officePhone: item.officePhone ?? item.office_phone ?? "",
     aadhaarProof: parseProfileValue(item.aadhaarProof ?? item.aadhaar_proof ?? null),
@@ -90,6 +95,16 @@ function normalizeProfileList(list = []) {
     otherDocument: parseProfileValue(item.otherDocument ?? item.other_document ?? null),
     otherContacts: normalizeProfileContacts(item.otherContacts ?? item.other_contacts ?? [])
   }));
+}
+
+function calculateAge(dateOfBirth) {
+  if (!dateOfBirth) return "";
+  const [year, month, day] = String(dateOfBirth).slice(0, 10).split("-").map(Number);
+  if (!year || !month || !day) return "";
+  const today = new Date();
+  let age = today.getFullYear() - year;
+  if (today.getMonth() + 1 < month || (today.getMonth() + 1 === month && today.getDate() < day)) age -= 1;
+  return age >= 0 ? age : "";
 }
 
 function normalizeProfileId(value) {
@@ -148,6 +163,8 @@ function normalizeLoanList(list = []) {
     loanType: item.loanType ?? item.loan_type ?? "",
     loanAmount: Number(item.loanAmount ?? item.loan_amount ?? 0),
     fileCharge: Number(item.fileCharge ?? item.file_charge ?? 0),
+    disbursementMode: item.disbursementMode ?? item.disbursement_mode ?? "",
+    disbursementAccountId: item.disbursementAccountId ?? item.disbursement_account_id ?? "",
     repayAmount: Number(item.repayAmount ?? item.repay_amount ?? 0),
     tenure: Number(item.tenure ?? 0),
     emi: Number(item.emi ?? 0),
@@ -166,6 +183,9 @@ function normalizePrefixList(list = []) {
   if (!Array.isArray(list)) return [];
   return list.map(item => ({
     id: Number(item.id ?? 0),
+    planName: item.planName ?? item.plan_name ?? item.name ?? item.type ?? item.loan_type ?? "",
+    frequency: String(item.frequency ?? "daily").toLowerCase(),
+    customDays: Number(item.customDays ?? item.custom_days ?? 0) || null,
     type: item.type ?? item.loan_type ?? "",
     amount: Number(item.amount ?? item.loan_amount ?? 0),
     repay: Number(item.repay ?? item.repay_amount ?? 0),
@@ -176,7 +196,7 @@ function normalizePrefixList(list = []) {
 
 async function refreshPrefixLoansFromServer() {
   const response = await apiFetch('/api/prefix-loans');
-  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Prefix Loan fetch failed');
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Loan Plan fetch failed');
   const payload = await response.json();
   const rows = normalizePrefixList(payload.data || []);
   APP_DATA[K.p] = rows;
@@ -190,24 +210,24 @@ async function savePrefixLoanToServer(loan, id = '') {
     body: JSON.stringify({...loan, legacyId: id || loan.legacyId || ''})
   });
   const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error || 'Unable to save Prefix Loan');
+  if (!response.ok) throw new Error(payload.error || 'Unable to save Loan Plan');
   return normalizePrefixList([payload.prefixLoan])[0];
 }
 
 async function deletePrefixLoan(id) {
-  if (!confirm('Delete this Prefix Loan?')) return;
+  if (!confirm('Delete this Loan Plan?')) return;
   try {
     if (DB_ONLINE) {
       const response = await apiFetch(`/api/prefix-loans/${encodeURIComponent(id)}`, {method:'DELETE'});
       const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || 'Unable to delete Prefix Loan');
+      if (!response.ok) throw new Error(payload.error || 'Unable to delete Loan Plan');
     }
     put(K.p, get(K.p).filter(x => String(x.id) !== String(id)));
     render('prefix');
-    toast('Prefix Loan deleted');
+    toast('Loan Plan deleted');
   } catch (error) {
     console.error(error);
-    toast(error.message || 'Unable to delete Prefix Loan');
+    toast(error.message || 'Unable to delete Loan Plan');
   }
 }
 
@@ -251,6 +271,11 @@ async function bootstrapDatabase() {
     }
 
     const data = await response.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("The database returned an invalid finance data response.");
+    }
+    window.__walletBalancesAvailable = Object.prototype.hasOwnProperty.call(data, K.w) && data[K.w] !== null && typeof data[K.w] === "object";
+    window.__loanDataAvailable = Array.isArray(data[K.loans]);
     DB_ONLINE = true;
 
     for (const key of DB_KEYS) {
@@ -266,6 +291,8 @@ async function bootstrapDatabase() {
         APP_DATA[key] = data[key];
       }
     }
+    if (!window.__loanDataAvailable) put(K.loans, []);
+    else if (!Array.isArray(APP_DATA[K.loans])) APP_DATA[K.loans] = [];
     profilesLoadedFromServer = Object.prototype.hasOwnProperty.call(data, "gf_profiles");
     if (profilesLoadedFromServer) hydrateLoanApplicantNames();
 
@@ -275,11 +302,11 @@ async function bootstrapDatabase() {
       if (DB_ONLINE) {
         try {
           for (const x of legacyPrefixes) {
-            const saved = await savePrefixLoanToServer({type:x[1], amount:x[2], repay:x[3], emi:x[4], tenure:x[5], legacyId:x[0]}, '');
+            const saved = await savePrefixLoanToServer({planName:x[1],type:x[1], amount:x[2], repay:x[3], emi:x[4], tenure:x[5], legacyId:x[0]}, '');
             if (saved) APP_DATA[K.p].push(saved);
           }
         } catch (e) {
-          console.warn('Prefix Loan SQL seed skipped:', e.message);
+          console.warn('Loan Plan SQL seed skipped:', e.message);
         }
       }
     } else if (DB_ONLINE) {
@@ -299,13 +326,34 @@ async function bootstrapDatabase() {
     if (!hasData(K.transactions)) put(K.transactions, []);
 
     console.log("Green Finance connected to SQL Server");
+    return true;
   } catch (error) {
     DB_ONLINE = false;
     console.error("Database load failed", error);
     toast("Database connection failed. Check SQL Server.");
+    return false;
   }
 }
 
+function showDatabaseLoadingState() {
+  const appRoot = document.getElementById("app");
+  if (!appRoot) return;
+  appRoot.innerHTML = `<section class="database-load-state" role="status" aria-live="polite"><span class="database-spinner" aria-hidden="true"></span><div><b>Loading finance data</b><small>Connecting to the database and checking balances...</small></div></section>`;
+}
+
+function showDatabaseUnavailableState() {
+  const appRoot = document.getElementById("app");
+  if (!appRoot) return;
+  appRoot.innerHTML = `<section class="database-load-state database-load-error" role="alert"><div class="database-load-icon">!</div><div><b>Finance data could not be loaded</b><small>Totals are hidden until the database responds, so outdated amounts are not shown.</small><button type="button" class="btn primary" onclick="retryDatabaseLoad()">Retry connection</button></div></section>`;
+}
+
+async function retryDatabaseLoad() {
+  showDatabaseLoadingState();
+  const loaded = await bootstrapDatabase();
+  if (!loaded) return showDatabaseUnavailableState();
+  applyRolePermissions();
+  render(history.state?.loanPortalPage || "dashboard", true);
+}
 // Legacy IndexedDB helpers are retained only for backward compatibility.
 // New uploads are stored in dbo.profiles document columns through /api/profiles.
 const PROFILE_DB = "green_finance_profile_files";
@@ -349,6 +397,15 @@ async function saveProfileFile(key, file) {
   } catch(e) { console.warn("Profile storage cleanup skipped", e); }
 })();
 const money = n => "₹" + (+n || 0).toLocaleString("en-IN");
+function formatDateDMY(value) {
+  if (!value) return "";
+  const raw = String(value).trim();
+  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[3]}/${iso[2]}/${iso[1]}`;
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? raw : d.toLocaleDateString("en-GB", { day: "2-digit", month: "2-digit", year: "numeric" });
+}
+
 const esc = s => String(s ?? "").replace(/[&<>"']/g, x => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[x]));
 const badge = s => `<span class="badge ${s === "Active" || s === "Approved" ? "active" : s === "Merged" ? "merged" : s === "Rejected" ? "rejected" : s === "Pending" ? "pending" : "inactive"}">${s}</span>`;
 const toast = s => { $("#toast").textContent = s; $("#toast").classList.add("show"); setTimeout(() => $("#toast").classList.remove("show"), 1800); };
@@ -451,7 +508,9 @@ function showLoginScreen() {
       applyRolePermissions();
       document.querySelector("aside").style.display = "";
       document.querySelector("main header").style.display = "";
-      bootstrapDatabase().finally(() => render());
+      showDatabaseLoadingState();
+      const loaded = await bootstrapDatabase();
+      if (loaded) render(); else showDatabaseUnavailableState();
     } catch (error) {
       toast(error.message || "Invalid login");
     }
@@ -510,6 +569,7 @@ function validatePAN(p) { return /^[A-Z]{5}[0-9]{4}[A-Z]{1}$/.test(p); }
 
 // CSV Export Utility
 function exportTableToCSV(filename, tableId) {
+  if (!isAdminUser()) return toast("Export CSV is available to Admin and SuperAdmin only.");
   let rows = [];
   let table = document.getElementById(tableId);
   if(!table) return;
@@ -584,10 +644,12 @@ async function downloadProfileProof(profileId, key, fileIndex = 0) {
 // UI Helpers
 function head(title, sub, button = "") { return `<div class="head"><div><div class="ey">${sub}</div><h1>${title}</h1></div>${button}</div>`; }
 function tableCard(title, headers, rows, id) {
-  return `<div class="card"><div class="toolbar"><b>${title}</b><div><button class="btn secondary" onclick="exportTableToCSV('${id}.csv','${id}')" style="margin-right:8px;">📥 Export CSV</button><input class="find" data-table="${id}" placeholder="Search..."></div></div><div class="table"><table id="${id}"><thead><tr>${headers.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
+  const tableClass = id === "et" ? " executive-table-wrap" : "";
+  const exportButton = isAdminUser() ? `<button class="btn secondary" onclick="exportTableToCSV('${id}.csv','${id}')" style="margin-right:8px;">Export CSV</button>` : "";
+  return `<div class="card"><div class="toolbar"><b>${title}</b><div>${exportButton}<input class="find" data-table="${id}" placeholder="Search..."></div></div><div class="table${tableClass}"><table id="${id}"><thead><tr>${headers.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div></div>`;
 }
 
-function field(l, n, v = "", t = "text", full = false) { return `<div class="field ${full ? "full" : ""}"><label>${l}</label>${t === "text" && full ? `<textarea name="${n}">${esc(v)}</textarea>` : `<input type="${t}" name="${n}" value="${esc(v)}" required>`}</div>`; }
+function field(l, n, v = "", t = "text", full = false) { return `<div class="field ${full ? "full" : ""}"><label>${l}</label>${t === "text" && full ? `<textarea name="${n}">${esc(v)}</textarea>` : `<input type="${t}" name="${n}" value="${esc(v)}" required>`}${t === "date" ? `<small class="date-format-hint">DD/MM/YYYY</small>` : ""}</div>`; }
 function num(l, n, v) { return field(l, n, v || 0, "number"); }
 function sel(l, n, a, v) { return `<div class="field"><label>${l}</label><select name="${n}">${a.map(z => `<option ${z === v ? "selected" : ""}>${z}</option>`).join("")}</select></div>`; }
 function person(p, x, g = false) { return [["Full Name", "name"], ["Age", "age"], ["Phone Number", "phone"], ["Email", "email"], ["Aadhaar Number", "aadhaar"], ["PAN Number", "pan"], ["Address", "address"], ["Occupation", "occupation"], ...(g ? [["Relationship with Customer", "relationship"]] : [])].map(([l, n]) => field(l, p + n, x[n] || "")).join(""); }
@@ -598,12 +660,12 @@ function formFields(x = {}, g = {}, id) {
 }
 
 
-// ==================== Profile / Master ====================
+// ==================== Customers ====================
 const profileRelations = ["Father","Mother","Brother","Sister","Spouse","Son","Daughter","Friend","Relative","Other"];
 
 function profileField(label, name, value="", type="text", required=true, extra="") {
   return `<div class="field"><label>${label}${required ? " *" : ""}</label>
-    <input type="${type}" name="${name}" value="${esc(value)}" ${required ? "required" : ""} ${extra}></div>`;
+    <input type="${type}" name="${name}" value="${esc(value)}" ${required ? "required" : ""} ${extra}>${type === "date" ? `<small class="date-format-hint">DD/MM/YYYY</small>` : ""}</div>`;
 }
 
 function profileContactRows(contacts=[]) {
@@ -624,16 +686,18 @@ function profileDrawer(id="") {
   const proofLabel = f => Array.isArray(f) ? f.map(item => esc(item.name)).join(", ") : f ? `${esc(f.name)} (${Math.round((f.size||0)/1024)} KB)` : "No file uploaded";
 
   // Same centered popup/modal pattern as Add Customer.
-  modal(`<div class="mhead"><div><div class="ey">Profile / Master</div><h2>${id ? "Edit Profile" : "Add Profile"}</h2></div><button type="button" class="close">×</button></div>
+  modal(`<div class="mhead"><div><div class="ey">Customers</div><h2>${id ? "Edit Customer" : "Add Customer"}</h2></div><button type="button" class="close">×</button></div>
     <form id="profileForm" class="profile-form">
       <div class="profile-section">
         <div class="profile-section-title">Personal Details</div>
         <div class="grid">
           ${profileField("Name","name",x.name||"")}
-          ${profileField("Age","age",x.age||"","number",true,'min="18" max="120"')}
+          ${profileField("Date of Birth","dateOfBirth",x.dateOfBirth ? String(x.dateOfBirth).slice(0,10) : "","date",true,`max="${new Date().toISOString().slice(0,10)}"`)}
+          ${profileField("Age","age",calculateAge(x.dateOfBirth),"number",false,'readonly aria-readonly="true" placeholder="Calculated from Date of Birth"')}
           ${profileField("Contact Number","phone",x.phone||"","tel",true,'inputmode="numeric" maxlength="10"')}
           ${profileField("Email","email",x.email||"","email",false)}
           ${profileField("Address","address",x.address||"","text",true)}
+          ${profileField("Area / Route","routeName",x.routeName||"","text",false,'placeholder="e.g. Ashok Nagar / Route 1"')}
 
           ${profileField("Work","work",x.work||"","text",false)}
           ${profileField("Work Place","workPlace",x.workPlace||"","text",false)}
@@ -774,6 +838,9 @@ function bindProfileDrawer(id, initialCount) {
   const form = $("#profileForm");
   const list = $("#otherContactsList");
   const selfImageInput = form.querySelector('input[name="selfImage"]');
+  const dobInput = form.querySelector('input[name="dateOfBirth"]');
+  const ageInput = form.querySelector('input[name="age"]');
+  dobInput?.addEventListener("input", () => { ageInput.value = calculateAge(dobInput.value); });
   const selfImagePreview = () => {
     const file = selfImageInput?.files?.[0];
     if (!file || !hasSelectedFile(file)) return;
@@ -831,7 +898,8 @@ function bindProfileDrawer(id, initialCount) {
     const pan = String(fd.get("pan")||"").toUpperCase();
     const email = String(fd.get("email")||"").trim();
     const address = String(fd.get("address")||"").trim();
-    const age = Number(fd.get("age"));
+    const dateOfBirth = String(fd.get("dateOfBirth") || "");
+    const age = calculateAge(dateOfBirth);
     const rows = [...list.querySelectorAll(".other-contact-row")];
     const aadhaarProofFile = fd.get("aadhaarProof");
     const panProofFile = fd.get("panProof");
@@ -845,7 +913,7 @@ function bindProfileDrawer(id, initialCount) {
 
     const name = String(fd.get("name")||"").trim();
     if (!name) return toast("Name is mandatory!");
-    if (!Number.isInteger(age) || age < 18 || age > 120) return toast("Enter a valid Age (18-120)!");
+    if (!dateOfBirth || !Number.isInteger(age) || age < 18 || age > 120) return toast("Enter a valid Date of Birth. Customer age must be 18-120 years.");
     if (!phone) return toast("Contact Number is mandatory!");
     if (!address) return toast("Address is mandatory!");
     if (!aadhaar) return toast("Aadhaar Number is mandatory!");
@@ -885,10 +953,12 @@ function bindProfileDrawer(id, initialCount) {
         ...(old || {}),
         id: profileId,
         name: String(fd.get("name")||"").trim(),
+        dateOfBirth,
         age,
         phone,
         email,
         address,
+        routeName: String(fd.get("routeName")||"").trim(),
         work: String(fd.get("work")||"").trim(),
         workPlace: String(fd.get("workPlace")||"").trim(),
         officePhone,
@@ -1005,14 +1075,79 @@ function profileViewSections(profile) {
 function viewProfile(id) {
   const x = findProfileById(id);
   if (!x) return;
-  modal(`<div class="mhead"><div><div class="ey">Profile / Master</div><h2>Profile Details</h2></div><button class="close">×</button></div>
+  window.__customerLedgerData = null;
+  modal(`<div class="mhead"><div><div class="ey">Customers</div><h2>Customer Details</h2></div><div class="profile-view-actions"><button type="button" class="btn secondary" onclick="printCustomerLedger()">Print Statement</button><button class="close">Close</button></div></div>
     <div class="profile-view">
       <div class="profile-view-section"><h3>Personal Details</h3><div class="profile-view-grid">
-        ${[["Name",x.name],["Age",x.age],["Contact Number",x.phone],["Email",x.email],["Address",x.address],["Work",x.work],["Work Place",x.workPlace],["Office Contact Number",x.officePhone],["Aadhaar No.",x.aadhaar],["PAN No.",x.pan]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1] || "—")}</b></div>`).join("")}
+        ${[["Name",x.name],["Date of Birth",formatDateDMY(x.dateOfBirth)],["Age",calculateAge(x.dateOfBirth) || x.age],["Contact Number",x.phone],["Email",x.email],["Address",x.address],["Area / Route",x.routeName],["Work",x.work],["Work Place",x.workPlace],["Office Contact Number",x.officePhone],["Aadhaar No.",x.aadhaar],["PAN No.",x.pan]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1] || "�")}</b></div>`).join("")}
       </div></div>
       ${profileViewSections(x)}
+      <div class="profile-view-section"><h3>Loan History</h3><div id="customerLoanHistory" class="dashboard-empty">Loading past loans and payment details...</div></div>
     </div><div class="foot"><button class="btn secondary close">Close</button></div>`);
   hydrateProfileViewImages();
+  loadCustomerLoanHistory(x);
+}
+
+async function loadCustomerLoanHistory(profile) {
+  const host = document.getElementById("customerLoanHistory");
+  if (!host) return;
+  const loans = (get(K.loans) || []).filter(loan => {
+    const applicantId = typeof loan.applicant === "object" ? (loan.applicant.id ?? loan.applicant.profile_id) : loan.applicant;
+    return normalizeProfileId(applicantId) === normalizeProfileId(profile.id);
+  });
+  if (!loans.length) {
+    host.innerHTML = '<div class="dashboard-empty">No past or current loans found for this customer.</div>';
+    return;
+  }
+  const session = getSession();
+  try {
+    const details = await Promise.all(loans.map(async loan => {
+      const query = new URLSearchParams({ executiveId: String(session?.id || "") });
+      const response = await apiFetch(`/api/payments/loan/${encodeURIComponent(loan.id)}?${query.toString()}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `Unable to load ${loan.id}`);
+      const history = Array.isArray(data.history) ? data.history : [];
+      const paid = history.reduce((sum, row) => sum + Math.max(0, Number(row.receiving_amount || 0)), 0);
+      const pending = history.reduce((sum, row) => sum + Math.max(0, Number(row.paying_amount || 0) - Number(row.receiving_amount || 0)), 0);
+      const penalty = history.reduce((sum, row) => sum + (row.penalty_paid ? 0 : Math.max(0, Number(row.penalty_amount || 0))), 0);
+      const next = history.filter(row => Math.max(0, Number(row.paying_amount || 0) - Number(row.receiving_amount || 0)) > 0 && !["Closed", "Cancelled"].includes(String(row.status || "")))
+        .sort((a, b) => String(a.payment_date || "").localeCompare(String(b.payment_date || "")))[0];
+      return { loan, data, paid, pending, penalty, next };
+    }));
+    if (!document.getElementById("customerLoanHistory")) return;
+    window.__customerLedgerData = { customer: profile, loans: details };
+    host.innerHTML = `<div class="customer-ledger-actions"><button type="button" class="btn secondary" onclick="printCustomerLedger()">Print Customer Statement</button></div><div class="table"><table><thead><tr><th>Loan ID</th><th>Status</th><th>Paid</th><th>Pending</th><th>Next Due</th><th>Penalty Due</th><th>Details</th></tr></thead><tbody>${details.map(item => `<tr><td><b>${esc(item.loan.id)}</b></td><td>${esc(item.loan.status || item.data.loan?.status || "Active")}</td><td>${money(item.paid)}</td><td>${money(item.pending)}</td><td>${item.next ? `${paymentDateDisplay(item.next.payment_date)} � ${money(Math.max(0, Number(item.next.paying_amount || 0) - Number(item.next.receiving_amount || 0)))}` : "�"}</td><td>${money(item.penalty)}</td><td><button class="btn secondary" onclick="openCustomerPaymentHistory('${esc(String(item.loan.id))}')">Payment History</button></td></tr>`).join("")}</tbody></table></div>`;
+  } catch (error) {
+    if (document.getElementById("customerLoanHistory")) host.innerHTML = `<div class="dashboard-empty">Loan payment details could not be loaded: ${esc(error.message)}</div>`;
+  }
+}
+
+function printCustomerLedger() {
+  const statement = window.__customerLedgerData;
+  if (!statement?.loans?.length) return toast("Customer statement is still loading or has no loan records.");
+  const customer = statement.customer || {};
+  const allRows = statement.loans.flatMap(item => (item.data.history || []).map(row => ({ ...row, loanId: item.loan.id })));
+  const totalPaid = statement.loans.reduce((sum, item) => sum + item.paid, 0);
+  const totalPending = statement.loans.reduce((sum, item) => sum + item.pending, 0);
+  const totalPenalty = statement.loans.reduce((sum, item) => sum + item.penalty, 0);
+  const loanSummary = statement.loans.map(item => `<tr><td>${esc(item.loan.id)}</td><td>${esc(item.loan.status || item.data.loan?.status || "Active")}</td><td>${money(item.paid)}</td><td>${money(item.pending)}</td><td>${money(item.penalty)}</td></tr>`).join("");
+  const transactions = allRows.map(row => `<tr><td>${esc(row.loanId)}</td><td>${esc(paymentDateDisplay(row.payment_date))}</td><td>${esc(row.day_number ?? "")}</td><td>${money(row.paying_amount)}</td><td>${money(row.receiving_amount)}</td><td>${money(Math.max(0, Number(row.paying_amount || 0) - Number(row.receiving_amount || 0)))}</td><td>${money(row.penalty_paid ? 0 : row.penalty_amount)}</td><td>${row.penalty_paid ? "Yes" : "No"}</td><td>${money(row.discount_amount)}</td><td>${esc(row.status || "")}</td></tr>`).join("");
+  const printWindow = window.open("", "_blank");
+  if (!printWindow) return toast("Allow pop-ups to print the customer statement.");
+  printWindow.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Customer Statement - ${esc(customer.name || "Customer")}</title><style>body{font:13px Arial,sans-serif;color:#172033;margin:28px}h1{font-size:22px;margin:0 0 5px}h2{font-size:16px;margin:22px 0 8px}.meta,.totals{display:flex;gap:24px;margin:14px 0}.meta span,.totals span{display:block;color:#526078}.meta b,.totals b{display:block;margin-top:4px}table{width:100%;border-collapse:collapse;margin-top:8px}th,td{border:1px solid #cbd3df;padding:6px;text-align:left;font-size:11px}th{background:#edf2f8}small{color:#526078}@media print{body{margin:12mm}tr{page-break-inside:avoid}}</style></head><body><h1>Customer Ledger / Statement</h1><small>Generated ${esc(new Date().toLocaleString("en-IN"))}</small><div class="meta"><div><span>Customer</span><b>${esc(customer.name || "�")}</b></div><div><span>Mobile</span><b>${esc(customer.phone || "�")}</b></div><div><span>Customer ID</span><b>${esc(customer.id || "�")}</b></div></div><div class="totals"><div><span>Total Loans</span><b>${statement.loans.length}</b></div><div><span>Total Paid</span><b>${money(totalPaid)}</b></div><div><span>Total Pending</span><b>${money(totalPending)}</b></div><div><span>Penalty Due</span><b>${money(totalPenalty)}</b></div></div><h2>Loan Summary</h2><table><thead><tr><th>Loan ID</th><th>Status</th><th>Paid</th><th>Pending</th><th>Penalty Due</th></tr></thead><tbody>${loanSummary}</tbody></table><h2>Payment Transactions</h2><table><thead><tr><th>Loan ID</th><th>Date</th><th>Day</th><th>Due</th><th>Received</th><th>Pending</th><th>Penalty Due</th><th>Penalty Paid</th><th>Discount</th><th>Status</th></tr></thead><tbody>${transactions || `<tr><td colspan="10">No payment records found.</td></tr>`}</tbody></table><script>window.onload=()=>{window.focus();window.print();};<\/script></body></html>`);
+  printWindow.document.close();
+}
+async function openCustomerPaymentHistory(loanId) {
+  const session = getSession();
+  try {
+    const query = new URLSearchParams({ executiveId: String(session?.id || "") });
+    const response = await apiFetch(`/api/payments/loan/${encodeURIComponent(loanId)}?${query.toString()}`);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Unable to load payment history.");
+    renderPaymentHistory(data.history || [], data.loan || { id: loanId });
+  } catch (error) {
+    toast(error.message || "Unable to load payment history.");
+  }
 }
 
 async function deleteProfile(id) {
@@ -1038,10 +1173,15 @@ async function deleteProfile(id) {
 }
 
 function renderProfiles() {
-  const d = get(K.profiles);
+  const allProfiles = get(K.profiles) || [];
+  const visibleProfileIds = new Set((get(K.loans) || []).map(loan => {
+    const applicant = loan.applicant;
+    return normalizeProfileId(typeof applicant === "object" ? (applicant?.id ?? applicant?.profile_id) : applicant);
+  }).filter(Boolean));
+  const d = isAdminUser() ? allProfiles : allProfiles.filter(profile => visibleProfileIds.has(normalizeProfileId(profile.id)));
   const rows = d.map((x,i) => `<tr>
     <td>${i+1}</td><td><b>${esc(x.name)}</b></td><td>${esc(x.phone)}</td><td>${esc(x.email)}</td>
-    <td>${esc(x.age)}</td><td>${esc(x.work)}</td><td>${esc(x.workPlace)}</td>
+    <td>${esc(x.routeName || "-")}</td><td>${esc(x.dateOfBirth ? formatDateDMY(x.dateOfBirth) : "�")}</td><td>${esc(calculateAge(x.dateOfBirth) || x.age || "�")}</td><td>${esc(x.work)}</td><td>${esc(x.workPlace)}</td>
     <td><div class="actions">
       <button class="btn secondary" onclick="viewProfile('${esc(String(x.id ?? ""))}')">View</button>${isAdminUser() ? `
       <button class="btn secondary" onclick="profileDrawer('${esc(String(x.id ?? ""))}')">Edit</button>
@@ -1049,16 +1189,16 @@ function renderProfiles() {
     </div></td>
   </tr>`).join("");
 
-  return head("Profile / Master", "Profile Management",
-    `<button class="btn primary top-add-btn" onclick="profileDrawer()">＋ Add Profile</button>`) +
+  return head("Customers", "Customer Management",
+    `<button class="btn primary top-add-btn" onclick="profileDrawer()">＋ Add Customer</button>`) +
     `<div class="card profile-list-card">
       <div class="toolbar">
-        <b>Profile List <span class="record-count">${d.length}</span></b>
+        <b>Customer List <span class="record-count">${d.length}</span></b>
         <input class="find profile-search" data-table="profileTable" placeholder="Search by name, contact number, email...">
       </div>
       <div class="table"><table id="profileTable"><thead><tr>
-        <th>S.No.</th><th>Name</th><th>Contact Number</th><th>Email</th><th>Age</th><th>Work</th><th>Work Place</th><th>Action</th>
-      </tr></thead><tbody>${rows || `<tr><td colspan="8" class="empty-table">No profiles found.</td></tr>`}</tbody></table></div>
+        <th>S.No.</th><th>Name</th><th>Contact Number</th><th>Email</th><th>Area / Route</th><th>Date of Birth</th><th>Age</th><th>Work</th><th>Work Place</th><th>Action</th>
+      </tr></thead><tbody>${rows || `<tr><td colspan="10" class="empty-table">No profiles found.</td></tr>`}</tbody></table></div>
     </div>`;
 }
 
@@ -1155,7 +1295,7 @@ async function newTransactionForm() {
 function reportDate(value) {
   if (!value) return "—";
   const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? esc(value) : d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+  return esc(formatDateDMY(value));
 }
 function reportMoney(value) { return money(Number(value || 0)); }
 async function loadReportAccounts() {
@@ -1333,30 +1473,133 @@ async function newTransactionForm() {
   }
 }
 
+function dashboardMetricSpinner() {
+  return `<span class="dashboard-metric-spinner" role="status" aria-label="Loading"></span>`;
+}
+
 async function refreshTodayDue() {
-  const totalEl = document.getElementById("todayDueTotal");
-  const countEl = document.getElementById("todayDueCount");
-  if (!totalEl || !countEl) return;
+  const dueTotalEl = document.getElementById("todayDueTotal");
+  const dueCountEl = document.getElementById("todayDueCount");
+  const collectedTotalEl = document.getElementById("todayCollectedTotal");
+  const collectedCountEl = document.getElementById("todayCollectedCount");
+  const pendingTotalEl = document.getElementById("todayPendingTotal");
+  const pendingCountEl = document.getElementById("todayPendingCount");
+  const emiCollectedEl = document.getElementById("emiCollectedTotal");
+  const penaltyCollectedEl = document.getElementById("penaltyCollectedTotal");
+  const penaltyDueEl = document.getElementById("penaltyDueTotal");
+  const totals = [dueTotalEl, collectedTotalEl, pendingTotalEl, emiCollectedEl, penaltyCollectedEl, penaltyDueEl];
+  if (totals.some(element => !element) || !dueCountEl || !collectedCountEl || !pendingCountEl) return;
+  window.__dashboardMetricsState = "loading";
+  totals.forEach(element => { element.innerHTML = dashboardMetricSpinner(); });
   try {
     const response = await apiFetch("/api/payments/due-today");
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.error || "Unable to load today's collection.");
+    const summary = payload.summary;
+    const requiredTotals = ["todayDue", "todayCollected", "todayPending", "emiCollected", "penaltyCollected", "penaltyDue"];
+    if (!summary || requiredTotals.some(key => !Object.prototype.hasOwnProperty.call(summary, key))) {
+      throw new Error("Dashboard totals are incomplete.");
+    }
     window.__todayDueItems = Array.isArray(payload.data) ? payload.data : [];
-    const total = window.__todayDueItems.reduce((sum, item) => sum + Number(item.amountDue || 0), 0);
-    totalEl.textContent = money(total);
-    countEl.textContent = `${window.__todayDueItems.length} customer${window.__todayDueItems.length === 1 ? "" : "s"} due today`;
+    window.__todayReceipts = Array.isArray(summary.receipts) ? summary.receipts : [];
+    dueTotalEl.textContent = money(Number(summary.todayDue));
+    const dueCount = Number(summary.todayDueCount || 0);
+    dueCountEl.textContent = `${dueCount} scheduled payment${dueCount === 1 ? "" : "s"}`;
+    collectedTotalEl.textContent = money(Number(summary.todayCollected));
+    const collectedCount = Number(summary.todayCollectedCount || 0);
+    collectedCountEl.textContent = `${collectedCount} receipt${collectedCount === 1 ? "" : "s"} recorded today`;
+    pendingTotalEl.textContent = money(Number(summary.todayPending));
+    const pendingCount = Number(summary.todayPendingCount || 0);
+    pendingCountEl.textContent = `${pendingCount} unpaid item${pendingCount === 1 ? "" : "s"}`;
+    emiCollectedEl.textContent = money(Number(summary.emiCollected));
+    penaltyCollectedEl.textContent = money(Number(summary.penaltyCollected));
+    penaltyDueEl.textContent = money(Number(summary.penaltyDue));
+    window.__dashboardMetricsState = "ready";
   } catch (error) {
-    countEl.textContent = "Unable to load today's dues";
+    window.__dashboardMetricsState = "error";
+    totals.forEach(element => { element.textContent = "�"; });
+    dueCountEl.textContent = collectedCountEl.textContent = pendingCountEl.textContent = "Data unavailable. Tap a card to retry.";
     console.error(error);
   }
 }
-
+function showDashboardMetricsState() {
+  const failed = window.__dashboardMetricsState === "error";
+  const body = failed
+    ? `<div class="dashboard-detail-empty">Dashboard totals could not be loaded. Retry before viewing this list.</div><div class="foot"><button type="button" class="btn primary" onclick="close();refreshTodayDue()">Retry</button></div>`
+    : `<div class="dashboard-detail-loading"><span class="database-spinner" aria-hidden="true"></span><b>Loading dashboard details...</b></div>`;
+  modal(`<div class="mhead"><div><div class="ey">Dashboard Details</div><h2>Finance totals</h2></div><button type="button" class="close" aria-label="Close details">�</button></div>${body}`);
+}
 function showTodayDueList() {
+  if (window.__dashboardMetricsState !== "ready") return showDashboardMetricsState();
   const items = window.__todayDueItems || [];
-  const rows = items.map(item => `<tr><td>${esc(item.dueDate || "Today")}</td><td>${esc(item.loanId)}</td><td><b>${esc(item.customerName)}</b></td><td><b>${money(item.amountDue)}</b></td><td><button class="btn primary" onclick="openTodayDuePayment('${esc(String(item.loanId))}')">Receive Payment</button></td></tr>`).join("");
-  modal(`<div class="mhead"><div><div class="ey">Today's Collection</div><h2>Customers Due Today</h2></div><button class="close">x</button></div>${rows ? `<div class="table"><table><thead><tr><th>Due Date</th><th>Loan ID</th><th>Customer</th><th>Amount Due</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-state" style="padding:24px">No payments are due today.</div>`}<div class="foot"><button class="btn secondary close">Close</button></div>`);
+  const rows = items.map(item => `<tr><td>${esc(item.dueDate || "Today")}</td><td>${esc(item.loanId)}</td><td><b>${esc(item.customerName)}</b></td><td>${money(item.installmentDue)}</td><td>${money(item.penaltyDue)}</td><td><b>${money(item.amountDue)}</b></td><td><button class="btn primary" onclick="openTodayDuePayment('${esc(String(item.loanId))}')">Receive Payment</button></td></tr>`).join("");
+  modal(`<div class="mhead"><div><div class="ey">Today's Collection</div><h2>Customers Due Today</h2></div><button class="close">x</button></div>${rows ? `<div class="table"><table><thead><tr><th>Due Date</th><th>Loan ID</th><th>Customer</th><th>EMI Due</th><th>Penalty Due</th><th>Total Due</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<div class="empty-state" style="padding:24px">No payments are due today.</div>`}<div class="foot"><button class="btn secondary close">Close</button></div>`);
 }
 
+function showDashboardDetailList(title, subtitle, headers, rows, emptyMessage = "No details available.") {
+  const table = rows.length
+    ? `<div class="dashboard-detail-table"><table><thead><tr>${headers.map(label => `<th>${esc(label)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div>`
+    : `<div class="dashboard-detail-empty">${esc(emptyMessage)}</div>`;
+  modal(`<div class="mhead"><div><div class="ey">Dashboard Details</div><h2>${esc(title)}</h2>${subtitle ? `<small>${esc(subtitle)}</small>` : ""}</div><button type="button" class="close" aria-label="Close details">�</button></div>${table}<div class="foot"><button type="button" class="btn secondary close">Close</button></div>`);
+}
+
+function showTodayPendingDetails() {
+  showTodayDueList();
+}
+
+function showTodayReceiptDetails(type = "all") {
+  if (window.__dashboardMetricsState !== "ready") return showDashboardMetricsState();
+  const receipts = window.__todayReceipts || [];
+  const filtered = receipts.filter(receipt => type === "emi" ? Number(receipt.emi_amount) > 0 : type === "penalty" ? Number(receipt.penalty_amount) > 0 : true);
+  const title = type === "emi" ? "EMI Collected" : type === "penalty" ? "Penalty Collected" : "Today Collected";
+  const rows = filtered.map(receipt => {
+    const emi = Number(receipt.emi_amount || 0), penalty = Number(receipt.penalty_amount || 0);
+    const date = String(receipt.receipt_date || "").slice(0, 10);
+    return `<tr><td>${esc(date)}</td><td><b>${esc(receipt.customer_name || "Customer")}</b></td><td>${esc(receipt.loan_id || "�")}</td><td>${money(emi)}</td><td>${money(penalty)}</td><td><b>${money(emi + penalty)}</b></td><td>${esc(receipt.received_by_name || "�")}</td></tr>`;
+  });
+  showDashboardDetailList(title, "Today's recorded customer receipts", ["Date", "Customer", "Loan ID", "EMI", "Penalty", "Received", "Collected By"], rows, "No receipt details have been recorded today.");
+}
+
+function showTodayPenaltyDueDetails() {
+  if (window.__dashboardMetricsState !== "ready") return showDashboardMetricsState();
+  const items = (window.__todayDueItems || []).filter(item => Number(item.penaltyDue || 0) > 0);
+  const rows = items.map(item => `<tr><td><b>${esc(item.customerName || "Customer")}</b></td><td>${esc(item.loanId || "�")}</td><td>${esc(item.dueDate || "�")}</td><td>${money(item.penaltyDue)}</td><td>${money(item.installmentDue)}</td></tr>`);
+  showDashboardDetailList("Penalty Due", "Unpaid penalties on outstanding installments", ["Customer", "Loan ID", "Due Date", "Penalty Due", "EMI Due"], rows, "No unpaid penalties are currently due.");
+}
+
+function showDashboardBalanceDetails(type) {
+  const session = getSession();
+  const wallet = get(K.w) || {};
+  const entries = isAdminUser() ? Object.entries(wallet) : [[session?.name || "My Account", wallet[session?.name] || { collected: 0, submitted: 0 }]];
+  const balances = entries.map(([name, values]) => {
+    const cash = Number(values?.collected || 0) - Number(values?.submitted || 0);
+    return { name, cash };
+  });
+  if (type === "bank") {
+    showDashboardDetailList("Bank Balance", "Bank balance is currently zero", ["Account", "Balance"], [`<tr><td>Bank funds</td><td><b>${money(0)}</b></td></tr>`], "No bank balance is recorded.");
+    return;
+  }
+  if (type !== "bank" && window.__walletBalancesAvailable !== true) {
+    showDashboardDetailList(type === "cash" ? "Cash Balance" : "Total Balance", "Wallet balances were not included in the database response.", ["Account", "Balance"], [], "Balance details are unavailable. Refresh after the wallet data source is restored.");
+    return;
+  }
+  if (type === "cash") {
+    const rows = balances.map(item => `<tr><td>${esc(item.name)}</td><td>${money(item.cash)}</td></tr>`);
+    showDashboardDetailList("Cash Balance", "Cash in hand by account", ["Executive", "Cash In Hand"], rows, "No cash balance details are available.");
+    return;
+  }
+  const rows = balances.map(item => `<tr><td>${esc(item.name)}</td><td>${money(item.cash)}</td><td>${money(0)}</td><td><b>${money(item.cash)}</b></td></tr>`);
+  rows.push(`<tr class="dashboard-detail-total"><td><b>Total</b></td><td><b>${money(balances.reduce((sum, item) => sum + item.cash, 0))}</b></td><td><b>${money(0)}</b></td><td><b>${money(balances.reduce((sum, item) => sum + item.cash, 0))}</b></td></tr>`);
+  showDashboardDetailList("Total Balance", "Cash balance plus bank balance", ["Account", "Cash", "Bank", "Total"], rows, "No balance details are available.");
+}
+
+function showDashboardWalletDetails() {
+  if (window.__walletBalancesAvailable !== true) {
+    showDashboardDetailList("Cash Summary", "Wallet data is unavailable.", ["Account", "Balance"], [], "The database did not return wallet summary data.");
+    return;
+  }
+  render("wallet");
+}
 function openTodayDuePayment(loanId) {
   window.__returnToDashboardAfterPayment = true;
   close();
@@ -1414,12 +1657,17 @@ function render(p = "dashboard", fromHistory = false) {
     const closedLoans = dashboardLoans.filter(loan => ["closed", "inactive"].includes(String(loan.status || "").toLowerCase()));
     const activeLoanValue = activeLoans.reduce((total, loan) => total + Number(loan.loanAmount || 0), 0);
     const scheduledRepayment = activeLoans.reduce((total, loan) => total + Number(loan.repayAmount || 0), 0);
+    const walletBalancesAvailable = window.__walletBalancesAvailable === true;
     const walletRows = isAdminUser()
       ? Object.values(w)
       : [w[session.name] || { collected: 0, submitted: 0 }];
-    const totalCollected = walletRows.reduce((total, wallet) => total + Number(wallet?.collected || 0), 0);
-    const totalSubmitted = walletRows.reduce((total, wallet) => total + Number(wallet?.submitted || 0), 0);
-    const inHandCash = totalCollected - totalSubmitted;
+    const totalCollected = walletBalancesAvailable ? walletRows.reduce((total, wallet) => total + Number(wallet?.collected || 0), 0) : null;
+    const totalSubmitted = walletBalancesAvailable ? walletRows.reduce((total, wallet) => total + Number(wallet?.submitted || 0), 0) : null;
+    const inHandCash = walletBalancesAvailable ? totalCollected - totalSubmitted : null;
+    const cashBalance = inHandCash;
+    const bankBalance = 0;
+    const totalBalance = cashBalance === null ? null : cashBalance + bankBalance;
+    const dashboardMoney = amount => amount === null ? "N/A" : money(amount);
     const recentLoans = dashboardLoans.slice().sort((left, right) =>
       (Date.parse(right.savedAt || "") || 0) - (Date.parse(left.savedAt || "") || 0)
     ).slice(0, 5);
@@ -1427,7 +1675,7 @@ function render(p = "dashboard", fromHistory = false) {
       const applicant = resolveProfileObject(loan.applicant);
       const executives = loanExecutiveNames(loan) || loan.executive || "—";
       return `<div class="dashboard-loan-row">
-        <div><b>${esc(loan.id)} � ${esc(applicant?.name || "—")}</b><small>${esc(loan.savedAt ? new Date(loan.savedAt).toLocaleDateString("en-IN") : "")}</small></div>
+        <div><b>${esc(loan.id)} � ${esc(applicant?.name || "—")}</b><small>${esc(loan.savedAt ? formatDateDMY(loan.savedAt) : "")}</small></div>
         <div><b>${money(loan.loanAmount)}</b><small>${esc(loan.tenure || 0)} days</small></div>
         <div><b>${esc(executives)}</b><small>${esc(loan.status || "Active")}</small></div>
         <button class="btn secondary" onclick="viewAddLoan('${esc(String(loan.id))}')">View</button>
@@ -1439,16 +1687,36 @@ function render(p = "dashboard", fromHistory = false) {
     const greeting = isAdminUser() ? "Loan Administration" : `Welcome, ${esc(session.name || "Executive")}`;
 
     h = head("Dashboard", "Loan Management") +
-      `<div class="welcome card"><div><div class="ey">${greeting}</div><h2>Loan Operations Overview</h2><p>Track loan creation, repayments, assignments, and cash handovers.</p></div><div class="dash-date">${new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}</div></div>
+      `<div class="welcome card"><div><div class="ey">${greeting}</div><h2>Loan Operations Overview</h2><p>Track loan creation, repayments, assignments, and cash handovers.</p></div><div class="dash-date">${formatDateDMY(new Date())}</div></div>
+       <div class="dashboard-today-grid">
+         <div class="card dashboard-today-card due" onclick="showTodayDueList()" role="button" tabindex="0"><span>Today Due</span><strong id="todayDueTotal"><span class="dashboard-metric-spinner" role="status" aria-label="Loading"></span></strong><small id="todayDueCount">Scheduled payments</small></div>
+         <div class="card dashboard-today-card collected" onclick="showTodayReceiptDetails('all')" role="button" tabindex="0"><span>Today Collected</span><strong id="todayCollectedTotal"><span class="dashboard-metric-spinner" role="status" aria-label="Loading"></span></strong><small id="todayCollectedCount">Receipts recorded today</small></div>
+         <div class="card dashboard-today-card pending" onclick="showTodayPendingDetails()" role="button" tabindex="0"><span>Today Pending</span><strong id="todayPendingTotal"><span class="dashboard-metric-spinner" role="status" aria-label="Loading"></span></strong><small id="todayPendingCount">Outstanding dues, including arrears</small></div>
+         <div class="card dashboard-today-card cashbook" onclick="render('transactions')" role="button" tabindex="0"><span>Cash Book</span><strong>Open ledger</strong><small>View cash entries and transactions</small></div>
+       </div>
+       <section class="dashboard-breakdown-section">
+         <div class="dashboard-breakdown-heading"><div class="ey">Today's Collection Breakdown</div></div>
+         <div class="dashboard-breakdown-grid">
+           <div class="card dashboard-breakdown-card emi" onclick="showTodayReceiptDetails('emi')"><span>EMI Collected</span><strong id="emiCollectedTotal"><span class="dashboard-metric-spinner" role="status" aria-label="Loading"></span></strong><small>EMI receipts recorded today</small></div>
+           <div class="card dashboard-breakdown-card penalty-collected" onclick="showTodayReceiptDetails('penalty')"><span>Penalty Collected</span><strong id="penaltyCollectedTotal"><span class="dashboard-metric-spinner" role="status" aria-label="Loading"></span></strong><small>Penalty receipts recorded today</small></div>
+           <div class="card dashboard-breakdown-card penalty-due" onclick="showTodayPenaltyDueDetails()"><span>Penalty Due</span><strong id="penaltyDueTotal"><span class="dashboard-metric-spinner" role="status" aria-label="Loading"></span></strong><small>Unpaid penalty balance</small></div>
+         </div>
+       </section>
+       <section class="dashboard-balance-section">
+         <div class="dashboard-balance-heading"><div><div class="ey">Current Funds</div><h2>Account Balance</h2></div><small>Total = Cash + Bank</small></div>
+         <div class="dashboard-balance-grid">
+           <div class="card dashboard-balance-card total" onclick="showDashboardBalanceDetails('total')"><span>Total Balance</span><strong>${dashboardMoney(totalBalance)}</strong><small>${walletBalancesAvailable ? "Cash plus bank funds" : "Wallet data unavailable"}</small></div>
+           <div class="card dashboard-balance-card cash" onclick="showDashboardBalanceDetails('cash')"><span>Cash Balance</span><strong>${dashboardMoney(cashBalance)}</strong><small>${walletBalancesAvailable ? "Cash currently in hand" : "Wallet data unavailable"}</small></div>
+           <div class="card dashboard-balance-card bank" onclick="showDashboardBalanceDetails('bank')"><span>Bank Balance</span><strong>${money(bankBalance)}</strong><small>Bank funds recorded</small></div>
+         </div>
+       </section>
        <div class="stats dashboard-stats">
-         <div class="card stat due-collection-card" onclick="showTodayDueList()" style="cursor:pointer"><span>Today's Collection</span><strong id="todayDueTotal">0</strong><small id="todayDueCount">Loading today's dues...</small></div>
          <div class="card stat" onclick="render('addloan')" style="cursor:pointer"><span>Active Loans</span><strong>${activeLoans.length}</strong><small>Loans currently in repayment</small></div>
-         <div class="card stat"><span>Active Loan Value</span><strong>${money(activeLoanValue)}</strong><small>Principal issued</small></div>
-         <div class="card stat"><span>Scheduled Repayment</span><strong>${money(scheduledRepayment)}</strong><small>Repay amount for active loans</small></div>
+         <div class="card stat" onclick="render('addloan')" style="cursor:pointer"><span>Active Loan Value</span><strong>${money(activeLoanValue)}</strong><small>Principal issued</small></div>
+         <div class="card stat" onclick="render('addloan')" style="cursor:pointer"><span>Scheduled Repayment</span><strong>${money(scheduledRepayment)}</strong><small>Repay amount for active loans</small></div>
          <div class="card stat" onclick="render('closeinactive')" style="cursor:pointer"><span>Closed / Inactive</span><strong>${closedLoans.length}</strong><small>Completed or inactive loans</small></div>
-         <div class="card stat"><span>Total Collected</span><strong>${money(totalCollected)}</strong><small>${isAdminUser() ? "Across all executives" : "Collected by you"}</small></div>
-         <div class="card stat"><span>Received by Admin</span><strong>${money(totalSubmitted)}</strong><small>Cash handed over${isAdminUser() ? "" : " by you"}</small></div>
-         <div class="card stat"><span>Cash In Hand</span><strong>${money(inHandCash)}</strong><small>${isAdminUser() ? "Pending executive handover" : "Pending your handover"}</small></div>
+         <div class="card stat" onclick="showDashboardWalletDetails()" style="cursor:pointer"><span>Total Collected</span><strong>${dashboardMoney(totalCollected)}</strong><small>${walletBalancesAvailable ? (isAdminUser() ? "Across all executives" : "Collected by you") : "Wallet data unavailable"}</small></div>
+         <div class="card stat" onclick="showDashboardWalletDetails()" style="cursor:pointer"><span>Received by Admin</span><strong>${dashboardMoney(totalSubmitted)}</strong><small>${walletBalancesAvailable ? `Cash handed over${isAdminUser() ? "" : " by you"}` : "Wallet data unavailable"}</small></div>
        </div>
        <div class="dashboard-panels">
          <section class="card dashboard-loans"><div class="dash-title"><b>${isAdminUser() ? "Recent Loans" : "My Assigned Loans"}</b><button class="dashboard-link" onclick="render('addloan')">View all loans</button></div>
@@ -1492,8 +1760,8 @@ function render(p = "dashboard", fromHistory = false) {
 
   if (p === "prefix") {
     let d = get(K.p);
-    h = head("Prefix Loan", "Loan Configuration", `<button class="btn primary top-add-btn" onclick="customizedLoanForm()">＋ Add Loan</button>`) +
-      tableCard("Loan List", ["ID", "Loan Type", "Given Amount", "Repay Amount", "EMI", "Tenure", "Action"], d.map(x => `<tr><td>${x.id}</td><td>${esc(x.type)}</td><td>${money(x.amount)}</td><td>${money(x.repay)}</td><td>${money(x.emi)}</td><td>${x.tenure} Days</td><td><button class="btn secondary" onclick="prefixForm('${x.id}')">Edit</button> <button class="btn danger" onclick="deletePrefixLoan('${x.id}')">Delete</button></td></tr>`).join(""), "pt");
+    h = head("Loan Plans", "Loan Configuration", `<button class="btn primary top-add-btn" onclick="customizedLoanForm()">＋ Add Loan</button>`) +
+      tableCard("Loan Plans", ["ID", "Plan Name", "Frequency", "Loan Type", "Given Amount", "Repay Amount", "EMI", "Tenure", "Action"], d.map(x => `<tr><td>${x.id}</td><td><b>${esc(x.planName || x.type)}</b></td><td>${esc(x.frequency === "custom days" ? `Every ${x.customDays} days` : (x.frequency || "daily").replace(/^./,c=>c.toUpperCase()))}</td><td>${esc(x.type)}</td><td>${money(x.amount)}</td><td>${money(x.repay)}</td><td>${money(x.emi)}</td><td>${x.tenure} Days</td><td><button class="btn secondary" onclick="prefixForm('${x.id}')">Edit</button> <button class="btn danger" onclick="deletePrefixLoan('${x.id}')">Delete</button></td></tr>`).join(""), "pt");
   }
 
   if (p === "customers") {
@@ -1506,8 +1774,17 @@ function render(p = "dashboard", fromHistory = false) {
     const allExecs = get(K.e);
     const d = showInactiveExecutives ? allExecs : allExecs.filter(x => String(x.status || "Active") === "Active");
     const toggle = `<label class="status-toggle"><input type="checkbox" ${showInactiveExecutives ? "checked" : ""} onchange="toggleExecutiveStatus(this.checked)"><span></span><b>${showInactiveExecutives ? "Active + Inactive" : "Active Only"}</b></label>`;
-    const rows = d.map(x => `<tr><td>${esc(x.executive_id ?? x.id)}</td><td><b>${esc(x.name)}</b></td><td>${esc(x.phone)}</td><td>${badge(x.status)}</td><td>${esc(x.role || "Executive")}</td><td><button class="btn secondary" onclick="viewExec('${esc(x.id)}')">View</button> <button class="btn secondary" onclick="execForm('${esc(x.id)}')">Edit</button> ${String(x.status) === "Active" ? `<button class="btn danger" onclick="del(K.e,'${esc(x.id)}','executives')">Inactive</button>` : `<button class="btn success" onclick="setExecutiveActive('${esc(x.id)}')">Activate</button>`}</td></tr>`).join("");
-    h = head("Executive", "Team Management", `<div style="display:flex;align-items:center;gap:12px">${toggle}<button class="btn primary" onclick="execForm()">＋ Add Executive</button></div>`) + tableCard("Executive List", ["ID", "Name", "Phone Number", "Status", "Role", "Action"], rows, "et");
+    const rows = d.map(x => {
+      const isSuperAdminAccount = String(x.role || "").trim().toLowerCase() === "superadmin";
+      const canManageAccount = !isSuperAdminAccount || isSuperAdminUser();
+      const isOwnSuperAdminAccount = isSuperAdminAccount && Number(getSession()?.id) === Number(x.executive_id ?? x.id);
+      const statusAction = String(x.status) === "Active"
+        ? (isOwnSuperAdminAccount ? "" : `<button class="btn danger" onclick="del(K.e,'${esc(x.id)}','executives')">Inactive</button>`)
+        : `<button class="btn success" onclick="setExecutiveActive('${esc(x.id)}')">Activate</button>`;
+      const lastLogin = x.last_login_time ? new Date(x.last_login_time).toLocaleString() : "Never";
+      return `<tr><td>${esc(x.executive_id ?? x.id)}</td><td><b>${esc(x.name)}</b></td><td>${esc(x.phone)}</td><td>${badge(x.status)}</td><td>${esc(x.role || "Executive")}</td><td>${esc(lastLogin)}</td><td>${esc(x.last_login_device || "N/A")}</td><td>${esc(x.last_login_ip || "N/A")}</td><td><div class="executive-row-actions"><button class="btn secondary" onclick="viewExec('${esc(x.id)}')">View</button> ${canManageAccount ? `<button class="btn secondary" onclick="execForm('${esc(x.id)}')">Edit</button> ${statusAction}` : ""}</div></td></tr>`;
+    }).join("");
+    h = head("Executive", "Team Management", `<div style="display:flex;align-items:center;gap:12px">${toggle}<button class="btn primary" onclick="execForm()">＋ Add Executive</button></div>`) + tableCard("Executive List", ["ID", "Name", "Phone Number", "Status", "Role", "Last Login", "Device", "IP Address", "Action"], rows, "et");
   }
 
   if (p === "applications") {
@@ -1528,7 +1805,7 @@ function render(p = "dashboard", fromHistory = false) {
         const appRoot = document.getElementById("app");
         if (appRoot) { render("transactions"); }
       }).catch(error => { window.__transactionsLoaded = false; toast(error.message || "Unable to load transactions."); });
-      h = head("Transactions", "Transaction Management", `<button class="btn primary top-add-btn" onclick="newTransactionForm()">＋ New Transaction</button>`) + `<div class="card"><div class="empty-state" style="padding:28px;text-align:center;color:#77869a">Loading transactions...</div></div>`;
+      h = head("Cash Book", "Transaction Management", `<button class="btn primary top-add-btn" onclick="newTransactionForm()">＋ New Transaction</button>`) + `<div class="card"><div class="empty-state" style="padding:28px;text-align:center;color:#77869a">Loading transactions...</div></div>`;
     } else {
       const rows = (get(K.transactions) || []).map(x => `<tr>
         <td>${esc(x.date || "—")}</td>
@@ -1540,8 +1817,8 @@ function render(p = "dashboard", fromHistory = false) {
         <td>${x.loanCreditAmount !== null && x.loanCreditAmount !== undefined ? `<b>${money(x.loanCreditAmount)}</b>` : "�"}</td>
         <td>${esc(x.remark || "—")}</td>
       </tr>`).join("");
-      h = head("Transactions", "Transaction Management", `<button class="btn primary top-add-btn" onclick="newTransactionForm()">＋ New Transaction</button>`) +
-        tableCard("Transaction History", ["Date", "From A/C", "To A/C", "From Loan", "To Loan", "Amount", "Loan Credit", "Remark"], rows || "", "transactionTable");
+      h = head("Cash Book", "Transaction Management", `<button class="btn primary top-add-btn" onclick="newTransactionForm()">＋ New Transaction</button>`) +
+        tableCard("Cash Book Entries", ["Date", "From A/C", "To A/C", "From Loan", "To Loan", "Amount", "Loan Credit", "Remark"], rows || "", "transactionTable");
     }
   }
 
@@ -1710,45 +1987,32 @@ function receiveCashDialog(execName, maxBal) {
 
 // Executive Collects EMI Dialog (Simulate Customer Payment)
 function collectEMIDialog(execName) {
-  let custs = get(K.c).filter(x => x.executive === execName || !x.executive);
-  let custOptions = custs.map(c => `<option value="${c.emi}">${esc(c.name)} (EMI: ${money(c.emi)})</option>`).join("");
+  const allLoans=(get(K.loans)||[]).filter(loan=>{const assigned=loanExecutiveNames(loan).split(',').map(name=>name.trim()).filter(Boolean);return !assigned.length||assigned.includes(execName);});
+  const session=getSession(),dateValue=new Date().toISOString().slice(0,10);
+  modal(`<div class="mhead"><div><div class="ey">Collection Management</div><h2>Collect EMI - ${esc(execName)}</h2></div><button class="close">x</button></div><div class="emi-collection-list-wrap"><div id="emiCollectionList" class="emi-collection-list"><div class="dashboard-empty"><span class="dashboard-metric-spinner"></span> Loading customer dues...</div></div></div><form class="form" id="emiForm"><input type="hidden" name="loanId"><div class="grid"><div class="field"><label>Selected Customer</label><input name="customerName" readonly placeholder="Choose a customer above"></div>${num("EMI Amount Collected","amount",0)}<div class="field"><label>Payment Mode</label><select name="paymentMode" required><option value="">Select payment mode</option><option value="Cash">Cash</option><option value="UPI">UPI</option><option value="Bank">Bank</option></select></div>${field("Date","date",dateValue,"date")}</div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn success">Add to Executive Wallet</button></div></form>`);
+  const form=$("#emiForm"),listHost=$("#emiCollectionList");if(!form||!listHost)return;
+  const amountInput=form.elements.namedItem("amount");
+  form.onsubmit=e=>{e.preventDefault();const amount=Number(amountInput.value),paymentMode=form.elements.namedItem("paymentMode").value;if(!form.elements.namedItem("loanId").value)return toast("Select a customer first.");if(amount<=0)return toast("Enter valid amount");if(!paymentMode)return toast("Select payment mode.");const wallet=get(K.w);if(!wallet[execName])wallet[execName]={collected:0,submitted:0};wallet[execName].collected+=amount;wallet[execName].collectionModes=wallet[execName].collectionModes||{Cash:0,UPI:0,Bank:0};wallet[execName].collectionModes[paymentMode]=(Number(wallet[execName].collectionModes[paymentMode])||0)+amount;wallet[execName].collections=wallet[execName].collections||[];wallet[execName].collections.push({loanId:form.elements.namedItem("loanId").value,customer:form.elements.namedItem("customerName").value,amount,paymentMode,date:form.elements.namedItem("date").value});put(K.w,wallet);close();render("wallet");toast(`Collected ${money(amount)} via ${paymentMode} added to ${execName}'s wallet`);};
+  (async()=>{
+    const rows=await Promise.all(allLoans.map(async loan=>{
+      const applicant=resolveProfileObject(loan.applicant)||{},profile=applicant.id?findProfileById(applicant.id):null,person={...(profile||{}),...applicant};let history=[],historyLoaded=!DB_ONLINE;
+      if(DB_ONLINE){try{const query=new URLSearchParams({executiveId:String(session?.id||"")}),response=await apiFetch(`/api/payments/loan/${encodeURIComponent(loan.id)}?${query.toString()}`),data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(data.error||"Could not load customer dues");history=Array.isArray(data.history)?data.history:[];historyLoaded=true;}catch(error){console.warn("Unable to load EMI details",loan.id,error);}}
+      const open=history.filter(item=>Math.max(0,Number(item.paying_amount||0)-Number(item.receiving_amount||0))>0&&!['Closed','Cancelled'].includes(String(item.status||''))).sort((a,b)=>String(a.payment_date||'').localeCompare(String(b.payment_date||'')));
+      const pending=historyLoaded?open.reduce((sum,item)=>sum+Math.max(0,Number(item.paying_amount||0)-Number(item.receiving_amount||0)),0):Number(loan.repayAmount||0),today=new Date(`${dateValue}T00:00:00`);
+      const addressParts=String(person.address||"").split(",").map(part=>part.trim()).filter(Boolean);
+      const routeName=String(person.routeName||person.route_name||(addressParts.length>1?addressParts[addressParts.length-2]:addressParts[0])||"Unassigned Route").trim();
+      const overdue=open.reduce((max,item)=>{const due=new Date(`${String(item.payment_date||'').slice(0,10)}T00:00:00`);return due<today?Math.max(max,Math.floor((today-due)/86400000)):max;},0),collectAmount=open[0]?Math.max(0,Number(open[0].paying_amount||0)-Number(open[0].receiving_amount||0)):Number(loan.emi||0),emiAmount=Number(loan.emi||open[0]?.paying_amount||0);
+      return {loan,person,routeName,phone:person.phone||person.mobile||"",image:person.selfImage?.dataUrl||"",id:String(person.id||""),emi:emiAmount,collectAmount,pending,overdue};
+    }));
+    if(!document.getElementById("emiCollectionList"))return;const dueRows=rows.filter(row=>row.pending>0||!DB_ONLINE);window.__emiCollectionRows=dueRows;
+    const routeGroups=new Map();
+    [...dueRows].sort((a,b)=>a.routeName.localeCompare(b.routeName)||String(a.person.name||"").localeCompare(String(b.person.name||""))).forEach(row=>{if(!routeGroups.has(row.routeName))routeGroups.set(row.routeName,[]);routeGroups.get(row.routeName).push(row);});
+    listHost.innerHTML=dueRows.length?`<div class="emi-route-groups">${[...routeGroups.entries()].map(([route,routeRows])=>`<section class="emi-route-group"><div class="emi-route-heading"><b>${esc(route)}</b><span>${routeRows.length} customer${routeRows.length===1?"":"s"}</span></div><div class="table emi-collection-table"><table><thead><tr><th>Customer</th><th>Mobile</th><th>EMI Amount</th><th>Pending Amount</th><th>Overdue Days</th><th>Action</th></tr></thead><tbody>${routeRows.map(row=>{const index=dueRows.indexOf(row),initials=String(row.person.name||"Customer").trim().split(/\s+/).map(part=>part[0]).join("").slice(0,2).toUpperCase();return `<tr><td><div class="emi-customer-cell"><div class="emi-customer-avatar"><img data-emi-image-id="${esc(row.id)}" data-image-data="${esc(row.image)}" src="${esc(row.image)}" alt="" style="display:${row.image?"block":"none"}"><span class="loan-person-photo-fallback" style="display:${row.image?"none":"flex"}">${esc(initials)}</span></div><div><b>${esc(row.person.name||"Customer")}</b><small>Loan ${esc(row.loan.id||"")}</small></div></div></td><td>${esc(row.phone||"-")}</td><td><b>${money(row.emi)}</b></td><td>${money(row.pending)}</td><td><span class="emi-overdue-badge ${row.overdue?"late":"current"}">${row.overdue} days</span></td><td><button type="button" class="btn success" onclick="selectEMICollectionCustomer(${index})">Select</button></td></tr>`;}).join("")}</tbody></table></div></section>`).join("")}</div>`:'<div class="dashboard-empty">No pending EMI customers found for this executive.</div>';
 
-  modal(`<div class="mhead"><h2>Collect EMI Payment (${esc(execName)})</h2><button class="close">×</button></div>
-    <form class="form" id="emiForm">
-      <div class="grid">
-        <div class="field"><label>Select Customer</label><select name="cust">${custOptions}</select></div>
-        ${num("EMI Amount Collected", "amount", 0)}
-        ${field("Date", "date", new Date().toISOString().slice(0, 10), "date")}
-      </div>
-      <div class="formfoot">
-        <button type="button" class="btn secondary close">Cancel</button>
-        <button class="btn success">Add to Executive Wallet</button>
-      </div>
-    </form>`);
-
-  let form = $("#emiForm");
-  let selCust = form.querySelector('[name="cust"]');
-  let amtInput = form.querySelector('[name="amount"]');
-  if (selCust && selCust.value) amtInput.value = selCust.value;
-
-  selCust.onchange = () => amtInput.value = selCust.value;
-
-  form.onsubmit = e => {
-    e.preventDefault();
-    let f = new FormData(e.target);
-    let amt = +f.get("amount");
-    if (amt <= 0) return toast("Enter valid amount");
-
-    let wallet = get(K.w);
-    if (!wallet[execName]) wallet[execName] = { collected: 0, submitted: 0 };
-    wallet[execName].collected += amt;
-    put(K.w, wallet);
-
-    close();
-    render("wallet");
-    toast(`Collected ${money(amt)} added to ${execName}'s wallet`);
-  };
+    all('[data-emi-image-id]').forEach(img=>loadLoanProfileSelfImage(img.dataset.emiImageId,img));
+  })();
 }
+function selectEMICollectionCustomer(index){const row=window.__emiCollectionRows?.[Number(index)],form=$("#emiForm");if(!row||!form)return;form.elements.namedItem("loanId").value=String(row.loan.id||"");form.elements.namedItem("customerName").value=row.person.name||"Customer";form.elements.namedItem("amount").value=Number(row.collectAmount||row.emi||0);}
 
 // Executive Form
 function hasExecutiveUsernameConflict(username, excludeId = null) {
@@ -1893,7 +2157,7 @@ function viewExec(id) {
   const x = get(K.e).find(v => String(v.id) === String(id));
   if (!x) return;
   const image = x.photo?.dataUrl || x.photo?.data_url || x.selfImage?.dataUrl || "";
-  modal(`<div class="mhead"><h2>Executive Details</h2><button class="close">×</button></div><div class="executive-view-head">${image ? `<img class="executive-view-photo" src="${esc(image)}" alt="${esc(x.name)} Executive Photo">` : `<div class="executive-view-photo executive-photo-fallback">${esc((x.name||"EX").split(" ").map(v=>v[0]).join("").slice(0,2).toUpperCase())}</div>`}<div><h3>${esc(x.name || "—")}</h3><span>${esc(x.id || "")}</span></div></div><div class="details">${[["Executive ID", x.id], ["Name", x.name], ["Phone Number", x.phone], ["Email", x.email], ["Username", x.username], ["Joining Date", x.joining], ["Status", x.status]].map(a => `<div class="detail"><label>${a[0]}</label><b>${esc(a[1])}</b></div>`).join("")}</div><div class="foot"><button class="btn secondary close">Close</button></div>`);
+  modal(`<div class="mhead"><h2>Executive Details</h2><button class="close">×</button></div><div class="executive-view-head">${image ? `<img class="executive-view-photo" src="${esc(image)}" alt="${esc(x.name)} Executive Photo">` : `<div class="executive-view-photo executive-photo-fallback">${esc((x.name||"EX").split(" ").map(v=>v[0]).join("").slice(0,2).toUpperCase())}</div>`}<div><h3>${esc(x.name || "—")}</h3><span>${esc(x.id || "")}</span></div></div><div class="details">${[["Executive ID", x.id], ["Name", x.name], ["Phone Number", x.phone], ["Email", x.email], ["Username", x.username], ["Joining Date", formatDateDMY(x.joining)], ["Status", x.status]].map(a => `<div class="detail"><label>${a[0]}</label><b>${esc(a[1])}</b></div>`).join("")}</div><div class="foot"><button class="btn secondary close">Close</button></div>`);
 }
 
 // Customer Form & Functions
@@ -1939,7 +2203,7 @@ function customerForm(id) {
 
 function viewCustomer(id) { let x = get(K.c).find(v => v.id === id); viewCommon(x, "Customer Loan Details"); }
 function personCard(title, x, g = false) { return `<div class="person"><h3>${title}</h3><div class="personbody">${[["Full Name", x.name], ["Age", x.age], ["Phone Number", x.phone], ["Email", x.email], ["Aadhaar Number", x.aadhaar], ["PAN Number", x.pan], ["Address", x.address], ["Occupation", x.occupation], ...(g ? [["Relationship", x.relationship]] : [])].map(a => `<div><label>${a[0]}</label><div>${esc(a[1] || "—")}</div></div>`).join("")}</div></div>`; }
-function viewCommon(x, title) { modal(`<div class="mhead"><div><h2>${title}</h2><small>${esc(x.loanId || "")}</small></div><button class="close">×</button></div><div class="details">${[["Loan ID", x.loanId], ["Customer Name", x.name || x.customer], ["Guarantor", x.guarantor?.name || x.guarantor], ["Loan Type", x.loanType || "Personal Loan"], ["Given Amount", money(x.amount)], ["Repay Amount", money(x.repay)], ["Tenure", x.tenure + " Days"], ["EMI", money(x.emi)], ["Loan Approval Date", x.approval], ["First EMI Date", x.firstEmi], ["Last EMI Date", x.lastEmi], ["Loan Status", x.status], ["Executive", x.executive], ["Remarks", x.remarks]].map(a => `<div class="detail"><label>${a[0]}</label><b>${esc(a[1] || "—")}</b></div>`).join("")}</div><div class="people">${personCard("Customer Details", x)}${personCard("Guarantor Details", x.guarantor || {}, true)}</div><div class="foot"><button class="btn secondary close">Close</button></div>`); }
+function viewCommon(x, title) { modal(`<div class="mhead"><div><h2>${title}</h2><small>${esc(x.loanId || "")}</small></div><button class="close">×</button></div><div class="details">${[["Loan ID", x.loanId], ["Customer Name", x.name || x.customer], ["Guarantor", x.guarantor?.name || x.guarantor], ["Loan Type", x.loanType || "Personal Loan"], ["Given Amount", money(x.amount)], ["Repay Amount", money(x.repay)], ["Tenure", x.tenure + " Days"], ["EMI", money(x.emi)], ["Loan Approval Date", formatDateDMY(x.approval)], ["First EMI Date", formatDateDMY(x.firstEmi)], ["Last EMI Date", formatDateDMY(x.lastEmi)], ["Loan Status", x.status], ["Executive", x.executive], ["Remarks", x.remarks]].map(a => `<div class="detail"><label>${a[0]}</label><b>${esc(a[1] || "—")}</b></div>`).join("")}</div><div class="people">${personCard("Customer Details", x)}${personCard("Guarantor Details", x.guarantor || {}, true)}</div><div class="foot"><button class="btn secondary close">Close</button></div>`); }
 
 function customizedLoanForm(id = "") {
   prefixForm(id);
@@ -1952,14 +2216,18 @@ async function prefixForm(id = "") {
     try { await refreshPrefixLoansFromServer(); x = get(K.p).find(v => String(v.id) === id); } catch(e) {}
   }
   if (id && !x) return;
-  modal(`<div class="mhead"><h2>${id ? "Edit" : "Add"} Prefix Loan</h2><button class="close">×</button></div>${formPrefix(x || {}, id)}`);
+  modal(`<div class="mhead"><h2>${id ? "Edit" : "Add"} Loan Plan</h2><button class="close">×</button></div>${formPrefix(x || {}, id)}`);
   const form = $("#pf");
   if (!form) return;
+  const frequencySelect=form.querySelector("#planFrequency"), customDaysField=form.querySelector("#planCustomDaysField"), customDaysInput=form.elements.namedItem("customDays");
+  frequencySelect?.addEventListener("change",()=>{const isCustom=frequencySelect.value==="custom days";customDaysField.style.display=isCustom?"":"none";customDaysInput.required=isCustom;if(!isCustom)customDaysInput.value="";});
   form.onsubmit = async e => {
     e.preventDefault();
     const f = new FormData(form);
-    const loan = { type: f.get("type"), amount: +f.get("amount"), repay: +f.get("repay"), emi: +f.get("emi"), tenure: +f.get("tenure") };
+    const loan = { planName: String(f.get("planName") || "").trim(), frequency: f.get("frequency") || "daily", customDays: Number(f.get("customDays") || 0) || null, type: f.get("type"), amount: +f.get("amount"), repay: +f.get("repay"), emi: +f.get("emi"), tenure: +f.get("tenure") };
+    if (!loan.planName) return toast("Enter Loan Plan Name.");
     if (!loan.type) return toast("Select Loan Type.");
+    if (loan.frequency === "custom days" && (!Number.isInteger(loan.customDays) || loan.customDays < 1 || loan.customDays > 365)) return toast("Custom frequency must be between 1 and 365 days.");
     if (loan.amount < 0 || loan.repay < 0 || loan.emi < 0 || loan.tenure < 0) return toast("Loan values cannot be negative.");
     try {
       if (DB_ONLINE) {
@@ -1970,12 +2238,12 @@ async function prefixForm(id = "") {
         const nextId = Math.max(0, ...get(K.p).map(v => Number(v.id) || 0)) + 1;
         put(K.p, id ? get(K.p).map(v => String(v.id) === id ? {...loan, id:Number(id)} : v) : [...get(K.p), {...loan, id:nextId}]);
       }
-      close(); render("prefix"); toast(id ? "Prefix Loan updated" : "Prefix Loan saved to SQL");
-    } catch (error) { console.error(error); toast(error.message || "Unable to save Prefix Loan."); }
+      close(); render("prefix"); toast(id ? "Loan Plan updated" : "Loan Plan saved to SQL");
+    } catch (error) { console.error(error); toast(error.message || "Unable to save Loan Plan."); }
   };
 }
 
-function formPrefix(x, id) { return `<form class="form" id="pf"><div class="grid"><div class="field"><label>Loan Type</label><input name="type" list="prefixLoanTypeOptions" value="${esc(x.type || "")}" required><datalist id="prefixLoanTypeOptions">${types.map(t => `<option value="${esc(t)}">`).join("")}</datalist></div>${num("Given Amount", "amount", x.amount)}${num("Repay Amount", "repay", x.repay)}${num("EMI", "emi", x.emi)}${num("Tenure (Days)", "tenure", x.tenure)}</div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Save</button></div></form>`; }
+function formPrefix(x, id) { const frequency=String(x.frequency||"daily").toLowerCase(); return `<form class="form" id="pf"><div class="grid"><div class="field"><label>Loan Plan Name</label><input name="planName" value="${esc(x.planName || x.type || "")}" maxlength="150" placeholder="e.g. Festival Special" required></div><div class="field"><label>Frequency</label><select name="frequency" id="planFrequency"><option value="daily" ${frequency==="daily"?"selected":""}>Daily</option><option value="weekly" ${frequency==="weekly"?"selected":""}>Weekly</option><option value="monthly" ${frequency==="monthly"?"selected":""}>Monthly</option><option value="custom days" ${frequency==="custom days"?"selected":""}>Custom Recovery Interval</option></select></div><div class="field" id="planCustomDaysField" style="display:${frequency==="custom days"?"":"none"}"><label>Recovery every (days)</label><input name="customDays" type="number" min="1" max="365" step="1" placeholder="e.g. 5, 10, 28" value="${esc(x.customDays||"")}" ${frequency==="custom days"?"required":""}></div><div class="field"><label>Loan Type</label><input name="type" list="prefixLoanTypeOptions" value="${esc(x.type || "")}" required><datalist id="prefixLoanTypeOptions">${types.map(t => `<option value="${esc(t)}">`).join("")}</datalist></div>${num("Given Amount", "amount", x.amount)}${num("Repay Amount", "repay", x.repay)}${num("EMI", "emi", x.emi)}${num("Tenure (Days)", "tenure", x.tenure)}</div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Save</button></div></form>`; }
 
 function normalizeApplication(x) { return { ...x, name: x.customer, amount: +x.amount, guarantor: x.guarantorDetails || x.guarantor || {}, status: x.status, remarks: x.remarks || "" }; }
 function viewApp(id, rejected = false) { let x = (rejected ? get(K.r) : get(K.a)).find(v => v.id === id); if (x) viewCommon(normalizeApplication(x), rejected ? "Rejected Loan Details" : "Loan Application Details"); }
@@ -1996,12 +2264,20 @@ function profileSummary(p) {
     selfImage:p.selfImage||null, otherContacts:Array.isArray(p.otherContacts)?p.otherContacts:[]
   };
 }
-function profileMatch(q) {
-  const s=String(q||"").trim().toLowerCase();
-  if(!s) return null;
-  return get(K.profiles).find(p => String(p.aadhaar||"").replace(/\s/g,"").toLowerCase()===s.replace(/\s/g,"") || String(p.pan||"").toLowerCase()===s);
-}
-async function loadLoanProfileSelfImage(profileId, imgEl) {
+function profileMatches(value) {
+  const query = String(value || "").trim().toLowerCase();
+  if (!query) return [];
+  const digits = query.replace(/\D/g, "");
+  return (get(K.profiles) || []).filter(profile => {
+    const name = String(profile.name || "").trim().toLowerCase();
+    const phone = String(profile.phone || "").replace(/\D/g, "");
+    const aadhaar = String(profile.aadhaar || "").replace(/\D/g, "");
+    const pan = String(profile.pan || "").trim().toLowerCase();
+    return name.includes(query)
+      || (digits.length >= 4 && (phone.endsWith(digits) || aadhaar.includes(digits)))
+      || (query.length >= 3 && pan.includes(query));
+  });
+}async function loadLoanProfileSelfImage(profileId, imgEl) {
   if (!profileId || !imgEl) return;
   try {
     const dataUrl = imgEl.dataset.imageData || "";
@@ -2035,6 +2311,34 @@ function hydrateLoanPersonImages() {
   });
 }
 
+async function hydrateSelectedLoanPersonSummaries() {
+  const hosts = all(".loan-person-history[data-profile-id]");
+  const session = getSession();
+  await Promise.all(hosts.map(async host => {
+    const profileId = normalizeProfileId(host.dataset.profileId);
+    const loans = (get(K.loans) || []).filter(loan => {
+      const applicant = loan.applicant;
+      const applicantId = typeof applicant === "object" ? (applicant?.id ?? applicant?.profile_id) : applicant;
+      return normalizeProfileId(applicantId) === profileId;
+    });
+    if (!loans.length) { host.innerHTML = '<span>No previous loans</span>'; return; }
+    try {
+      const summaries = await Promise.all(loans.map(async loan => {
+        const query = new URLSearchParams({ executiveId: String(session?.id || "") });
+        const response = await apiFetch(`/api/payments/loan/${encodeURIComponent(loan.id)}?${query.toString()}`);
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "Unable to load loan summary");
+        const history = Array.isArray(data.history) ? data.history : [];
+        const pending = history.reduce((sum, row) => sum + Math.max(0, Number(row.paying_amount || 0) - Number(row.receiving_amount || 0)), 0);
+        const penalty = history.reduce((sum, row) => sum + (row.penalty_paid ? 0 : Math.max(0, Number(row.penalty_amount || 0))), 0);
+        return { id: loan.id, status: loan.status || data.loan?.status || "Active", pending, penalty };
+      }));
+      if (!host.isConnected) return;
+      host.innerHTML = `<b>Previous loans (${summaries.length})</b>${summaries.map(item => `<div class="loan-person-history-row"><span>${esc(item.id)} � ${esc(item.status)}</span><span>Pending ${money(item.pending)}${item.penalty ? ` � Penalty ${money(item.penalty)}` : ""}</span></div>`).join("")}`;
+    } catch (error) { if (host.isConnected) host.innerHTML = '<span>Loan summary unavailable</span>'; }
+  }));
+}
+
 function addLoanPersonCard(role, p) {
   const person = resolveProfileObject(p);
   const title = role==='applicant' ? 'Applicant' : role==='guarantor1' ? 'Guarantor 1' : 'Guarantor 2';
@@ -2048,7 +2352,7 @@ function addLoanPersonCard(role, p) {
         <div><span class="loan-role">${title}</span><h3>Not added</h3></div>
         <button type="button" class="loan-plus" onclick="selectLoanPerson('${role}')" aria-label="Add ${title}">＋</button>
       </div>
-      <p class="loan-muted">Click + to search Profile List.</p>
+      <p class="loan-muted">Click + to search Customer List.</p>
     </div>`;
   }
 
@@ -2075,6 +2379,7 @@ function addLoanPersonCard(role, p) {
       <span><b>Address</b>${esc(person.address||'—')}</span>
       <span><b>Work</b>${esc(person.work||'—')}</span>
     </div>
+    <div class="loan-person-history" data-profile-id="${photoId}">Loading prior loans and pending...</div>
     <div class="loan-person-actions"><button type="button" class="btn secondary loan-view-btn" onclick="viewLoanPerson('${role}')">View</button><button type="button" class="btn secondary loan-change-btn" onclick="selectLoanPerson('${role}')">Change</button></div>
   </div>`;
 }
@@ -2091,6 +2396,8 @@ function captureAddLoanDraft() {
     loanType: String(fd.get("loanType") || ""),
     loanAmount: Number(fd.get("loanAmount") || 0),
     fileCharge: Number(fd.get("fileCharge") || 0),
+    disbursementMode: fd.get("disbursementMode") || "",
+    disbursementAccountId: fd.get("disbursementAccountId") || "",
     repayAmount: Number(fd.get("repayAmount") || 0),
     penaltyFee: Number(fd.get("penaltyFee") || 0),
     tenure: Number(fd.get("tenure") || 0),
@@ -2113,10 +2420,11 @@ function addLoanForm(id="", referenceLoanId="", preserveDraft=false) {
   const source=window.__referenceLoanId && !id ? loans.find(x=>String(x.id)===String(window.__referenceLoanId)) : null;
   if(id&&!old)return;
   const prefix=get(K.p), activeEx=get(K.e).filter(e=>String(e.status || 'Active').toLowerCase()==='active' && String(e.role || 'Executive').trim().toUpperCase()==='EXECUTIVE');
+  const activeDisbursementAccounts=get(K.e).filter(account=>String(account.status||'Active').toLowerCase()==='active');
   const data=(preserveDraft && window.__newLoanDraft) || old || window.__newLoanDraft || (source ? {
     applicant:source.applicant, guarantor1:source.guarantor1, guarantor2:source.guarantor2,
-    loanType:"",loanAmount:"",fileCharge:0,repayAmount:"",penaltyFee:0,tenure:"",emi:"",startDate:"",endDate:"",executive:getSession()?.name||""
-  } : {applicant:null,guarantor1:null,guarantor2:null,loanType:"",loanAmount:"",fileCharge:0,repayAmount:"",penaltyFee:0,tenure:"",emi:"",startDate:"",endDate:"",executive:""});
+    loanType:"",loanAmount:"",fileCharge:0,disbursementMode:"",disbursementAccountId:"",repayAmount:"",penaltyFee:0,tenure:"",emi:"",startDate:"",endDate:"",executive:getSession()?.name||""
+  } : {applicant:null,guarantor1:null,guarantor2:null,loanType:"",loanAmount:"",fileCharge:0,disbursementMode:"",disbursementAccountId:"",repayAmount:"",penaltyFee:0,tenure:"",emi:"",startDate:"",endDate:"",executive:""});
   window.__newLoanDraft=data;
   window.__activeAddLoanId=id||"";
   const referenceSection=source ? `<div class="loan-detail-section"><div class="title">Previous Loan Reference</div><div class="grid"><div class="field"><label>Reference Loan ID</label><input type="text" name="referenceLoanId" value="${esc(source.id)}" readonly></div><div class="field full"><label>Reference Remark</label><textarea name="referenceRemark" rows="3" placeholder="Why is this new loan being given?">${esc(window.__referenceRemark||'')}</textarea></div></div><p class="form-help">Reference ID is automatically the selected Close &amp; Inactive loan ID.</p></div>` : '';
@@ -2125,9 +2433,10 @@ function addLoanForm(id="", referenceLoanId="", preserveDraft=false) {
       <div class="loan-party-grid">${addLoanPersonCard('applicant',data.applicant)}${addLoanPersonCard('guarantor1',data.guarantor1)}${addLoanPersonCard('guarantor2',data.guarantor2)}</div>
       ${referenceSection}
       <div class="loan-detail-section"><div class="title">Loan Details</div><div class="grid">
-        <div class="field"><label>Prefix Loan</label><select name="prefixLoan" id="addLoanPrefix"><option value="">Select Prefix Loan / Manual Entry</option>${prefix.map(x=>`<option value="${esc(x.id)}" ${String(x.id)===String(data.prefixLoanId)?'selected':''}>${esc(x.id)} — ${esc(x.type)} — ${money(x.amount)}</option>`).join('')}</select></div>
+        <div class="field"><label>Loan Plan</label><select name="prefixLoan" id="addLoanPrefix"><option value="">Select Loan Plan / Manual Entry</option>${prefix.map(x=>`<option value="${esc(x.id)}" ${String(x.id)===String(data.prefixLoanId)?'selected':''}>${esc(x.planName || x.type)} — ${esc(x.type)} — ${money(x.amount)}</option>`).join('')}</select></div>
         <div class="field"><label>Loan Type</label><input name="loanType" list="loanTypeOptions" value="${esc(data.loanType||'')}" required><datalist id="loanTypeOptions">${[...new Set([...types,...prefix.map(x=>x.type),...loans.map(x=>x.loanType)].filter(Boolean))].map(x=>`<option value="${esc(x)}">`).join('')}</datalist></div>
-        ${num('Given Amount','loanAmount',data.loanAmount)}${num('File Charge','fileCharge',data.fileCharge ?? 0)}${num('Repay Amount','repayAmount',data.repayAmount)}${num('Penalty on Short Payment (₹)','penaltyFee',data.penaltyFee ?? 0)}${num('Tenure (Days)','tenure',data.tenure)}${num('EMI','emi',data.emi)}
+        ${num('Given Amount','loanAmount',data.loanAmount)}${num('File Charge','fileCharge',data.fileCharge ?? 0)}<div class="field"><label>Disbursement Mode</label><select name="disbursementMode" required><option value="">Select mode</option>${["Cash","Bank","UPI"].map(mode=>`<option value="${mode}" ${String(data.disbursementMode||"")===mode?"selected":""}>${mode}</option>`).join("")}</select></div><div class="field"><label>Disbursement From Account</label><select name="disbursementAccountId" required><option value="">Select source account</option>${activeDisbursementAccounts.map(account=>`<option value="${esc(account.executive_id ?? account.id)}" ${String(data.disbursementAccountId||"")===String(account.executive_id ?? account.id)?"selected":""}>${esc(transactionAccountLabel(account))}</option>`).join("")}</select></div>${num('Repay Amount','repayAmount',data.repayAmount)}${num('Penalty on Short Payment (₹)','penaltyFee',data.penaltyFee ?? 0)}${num('Tenure (Days)','tenure',data.tenure)}${num('EMI','emi',data.emi)}
+        <div class="field full loan-schedule-preview-field"><label>Repayment Schedule Preview</label><div id="loanSchedulePreview" class="loan-schedule-preview"><span>Enter start date, tenure, repay amount and EMI to preview.</span></div></div>
         <div class="field full"><label>Remarks</label><textarea name="remarks" rows="3">${esc(data.remarks||'')}</textarea></div>
         ${field('Start Date','startDate',data.startDate||'','date')}${field('End Date','endDate',data.endDate||'','date')}
         ${[1,2,3].map(n=>`<div class="field"><label>Executive ${n}${n===1?' (Required)':' (Optional)'}</label><select name="${n===1?'executive':`executive${n}Id`}" id="addLoanExecutive${n}"><option value="">${n===1?'Select Active Executive':'None'}</option>${activeEx.map(e=>`<option value="${n===1?esc(e.name):esc(e.executive_id ?? '')}" data-executive-id="${esc(e.executive_id ?? '')}" ${(n===1?e.name===data.executive:String(e.executive_id)===String(data[`executive${n}Id`]||''))?'selected':''}>${esc(e.name)}</option>`).join('')}</select></div>`).join('')}
@@ -2135,11 +2444,30 @@ function addLoanForm(id="", referenceLoanId="", preserveDraft=false) {
       <div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">${id?'Update Loan':'Save Loan'}</button></div>
     </form>`);
   hydrateLoanPersonImages();
+  hydrateSelectedLoanPersonSummaries();
   const f=$('#addLoanForm'), prefixSelect=$('#addLoanPrefix'), amount=f.querySelector('[name="loanAmount"]'), repay=f.querySelector('[name="repayAmount"]'), tenure=f.querySelector('[name="tenure"]'), emi=f.querySelector('[name="emi"]'), start=f.querySelector('[name="startDate"]'), end=f.querySelector('[name="endDate"]'), type=f.querySelector('[name="loanType"]');
-  function applyPrefix(){const x=get(K.p).find(v=>String(v.id)===String(prefixSelect.value));if(!x)return; amount.value=x.amount;repay.value=x.repay;tenure.value=x.tenure;emi.value=x.emi;type.value=x.type;calcEnd();}
+  function applyPrefix(){const x=get(K.p).find(v=>String(v.id)===String(prefixSelect.value));if(!x)return; amount.value=x.amount;repay.value=x.repay;tenure.value=x.tenure;emi.value=x.emi;type.value=x.type;calcEnd();renderSchedulePreview();}
   function calcEnd(){if(start.value&&tenure.value>0){end.value=dateAdd(new Date(start.value+'T00:00:00'),+tenure.value);}}
   function calcTenure(){if(start.value&&end.value){const a=new Date(start.value+'T00:00:00'),b=new Date(end.value+'T00:00:00');const days=Math.round((b-a)/86400000);if(days>=0)tenure.value=days;}}
-  prefixSelect.onchange=applyPrefix; start.onchange=()=>{calcEnd()}; end.onchange=calcTenure;
+  function renderSchedulePreview(){
+    const host=$('#loanSchedulePreview');if(!host)return;
+    const days=Number(tenure.value),total=Number(repay.value),installment=Number(emi.value);
+    if(!start.value||!Number.isInteger(days)||days<1||!Number.isFinite(total)||total<=0||!Number.isFinite(installment)||installment<=0){host.innerHTML='<span>Enter start date, tenure, repay amount and EMI to preview.</span>';return;}
+    if(days>2000){host.innerHTML='<span>Preview is limited to 2,000 instalments.</span>';return;}
+    const selectedPlan=get(K.p).find(v=>String(v.id)===String(prefixSelect.value));
+    const frequency=selectedPlan?.frequency||"daily", interval=frequency==="weekly"?7:frequency==="monthly"?30:frequency==="custom days"?Math.max(1,Number(selectedPlan.customDays)||1):1;
+    const count=Math.ceil(days/interval), rows=[];let scheduledTotal=0;
+    for(let index=0;index<count;index++){
+      const before=Math.min(total,Math.round(installment*index*100)/100);
+      const after=Math.min(total,Math.round(installment*(index+1)*100)/100);
+      const due=Math.max(0,Math.round((after-before)*100)/100);scheduledTotal+=due;
+      const date=new Date(`${start.value}T00:00:00`);date.setDate(date.getDate()+index*interval);
+      rows.push(`<tr><td>${index+1}</td><td>${date.toLocaleDateString('en-GB')}</td><td><b>${money(due)}</b></td></tr>`);
+    }
+    const remaining=Math.max(0,Math.round((total-scheduledTotal)*100)/100);
+    host.innerHTML=`<div class="loan-schedule-preview-summary">${count} instalment(s) � ${frequency==="custom days"?`Every ${interval} days`:frequency[0].toUpperCase()+frequency.slice(1)} � Scheduled ${money(scheduledTotal)}${remaining?` � Repay amount remaining ${money(remaining)}`:''}</div><div class="loan-schedule-preview-table"><table><thead><tr><th>EMI #</th><th>Due Date</th><th>EMI</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+  }
+  prefixSelect.onchange=applyPrefix; start.onchange=()=>{calcEnd();renderSchedulePreview()}; end.onchange=()=>{calcTenure();renderSchedulePreview()};
   // Keep given amount as an independent required input. Any two of Repay Amount,
   // Tenure and EMI calculate the third; EMI is whole rupees and day one absorbs rounding.
   let calculatingLoanValues = false;
@@ -2165,11 +2493,13 @@ function addLoanForm(id="", referenceLoanId="", preserveDraft=false) {
     }
     if (tenure.value && Number(tenure.value) > 0) calcEnd();
     calculatingLoanValues = false;
+    renderSchedulePreview();
   }
+  renderSchedulePreview();
   repay.addEventListener('input', () => syncLoanValues('repay'));
   tenure.addEventListener('input', () => { calcEnd(); syncLoanValues('tenure'); });
   emi.addEventListener('input', () => syncLoanValues('emi'));
-  f.onsubmit=async e=>{e.preventDefault();const fd=new FormData(f), d=get(K.loans); if(!data.applicant)return toast('Applicant is mandatory.'); if(!fd.get('loanAmount')||+fd.get('loanAmount')<=0)return toast('Enter Given Amount.'); if(!fd.get('repayAmount')||+fd.get('repayAmount')<+fd.get('loanAmount'))return toast('Repay Amount must be equal to or greater than Given Amount.'); if(fd.get('fileCharge')===''||!Number.isFinite(+fd.get('fileCharge'))||+fd.get('fileCharge')<0)return toast('Enter a valid File Charge (0 or more).'); if(fd.get('penaltyFee')===''||!Number.isFinite(+fd.get('penaltyFee'))||+fd.get('penaltyFee')<0)return toast('Enter a valid Penalty amount (0 or more).'); if(!fd.get('tenure')||+fd.get('tenure')<=0)return toast('Enter valid Tenure.'); if(!fd.get('emi')||+fd.get('emi')<=0)return toast('Enter valid EMI.'); if(!fd.get('startDate'))return toast('Select Start Date.'); if(!fd.get('endDate'))calcEnd(); if(!fd.get('executive'))return toast('Select an Active Executive.');
+  f.onsubmit=async e=>{e.preventDefault();const fd=new FormData(f), d=get(K.loans); if(!data.applicant)return toast('Applicant is mandatory.'); if(!fd.get('loanAmount')||+fd.get('loanAmount')<=0)return toast('Enter Given Amount.'); if(!fd.get('repayAmount')||+fd.get('repayAmount')<+fd.get('loanAmount'))return toast('Repay Amount must be equal to or greater than Given Amount.'); if(fd.get('fileCharge')===''||!Number.isFinite(+fd.get('fileCharge'))||+fd.get('fileCharge')<0)return toast('Enter a valid File Charge (0 or more).'); if(fd.get('penaltyFee')===''||!Number.isFinite(+fd.get('penaltyFee'))||+fd.get('penaltyFee')<0)return toast('Enter a valid Penalty amount (0 or more).'); if(!fd.get('disbursementMode'))return toast('Select disbursement mode.'); if(!fd.get('disbursementAccountId'))return toast('Select disbursement source account.'); if(!fd.get('tenure')||+fd.get('tenure')<=0)return toast('Enter valid Tenure.'); if(!fd.get('emi')||+fd.get('emi')<=0)return toast('Enter valid EMI.'); if(!fd.get('startDate'))return toast('Select Start Date.'); if(!fd.get('endDate'))calcEnd(); if(!fd.get('executive'))return toast('Select an Active Executive.');
     const personIds = [data.applicant?.id, data.guarantor1?.id, data.guarantor2?.id].filter(Boolean).map(v => String(v));
     if (new Set(personIds).size !== personIds.length) return toast('Applicant, Guarantor 1 and Guarantor 2 must be different profiles.');
     if(source && !String(fd.get('referenceRemark')||'').trim())return toast('Enter Reference Remark.');
@@ -2180,7 +2510,7 @@ function addLoanForm(id="", referenceLoanId="", preserveDraft=false) {
     const executive3Id = Number(f.querySelector('[name="executive3Id"]').value || 0) || null;
     const selectedExecIds = [assignedExecutiveId, executive2Id, executive3Id].filter(Boolean);
     if (new Set(selectedExecIds).size !== selectedExecIds.length) return toast('Select different executives for each slot.');
-    const o={...(old||{}),id:id||nextLoanId,applicant:data.applicant,guarantor1:data.guarantor1||null,guarantor2:data.guarantor2||null,prefixLoanId:prefixSelect.value,loanType:fd.get('loanType'),remarks:String(fd.get('remarks')||'').trim(),loanAmount:+fd.get('loanAmount'),fileCharge:+fd.get('fileCharge'),repayAmount:+fd.get('repayAmount'),penaltyFee:+fd.get('penaltyFee'),tenure:+fd.get('tenure'),emi:+fd.get('emi'),startDate:fd.get('startDate'),endDate:fd.get('endDate'),executive:fd.get('executive'),assignedExecutiveId,executive2Id,executive3Id,status:(old?.status || 'Active'),createdBy:getSession()?.id || null,savedAt:new Date().toISOString()};
+    const o={...(old||{}),id:id||nextLoanId,applicant:data.applicant,guarantor1:data.guarantor1||null,guarantor2:data.guarantor2||null,prefixLoanId:prefixSelect.value,loanType:fd.get('loanType'),remarks:String(fd.get('remarks')||'').trim(),loanAmount:+fd.get('loanAmount'),fileCharge:+fd.get('fileCharge'),repayAmount:+fd.get('repayAmount'),disbursementMode:fd.get('disbursementMode'),disbursementAccountId:Number(fd.get('disbursementAccountId')),penaltyFee:+fd.get('penaltyFee'),tenure:+fd.get('tenure'),emi:+fd.get('emi'),startDate:fd.get('startDate'),endDate:fd.get('endDate'),executive:fd.get('executive'),assignedExecutiveId,executive2Id,executive3Id,status:(old?.status || 'Active'),createdBy:getSession()?.id || null,savedAt:new Date().toISOString()};
     if(source){o.referenceLoanId=source.id;o.referenceRemark=String(fd.get('referenceRemark')||'').trim();}
     try {
       if (DB_ONLINE) {
@@ -2210,13 +2540,41 @@ function newLoanFromInactive(id){
   addLoanForm('', String(source.id));
 }
 
-function selectLoanPerson(role){captureAddLoanDraft();
-  modal(`<div class="mhead"><div><div class="ey">Profile List</div><h2>Search ${role==='applicant'?'Applicant':role==='guarantor1'?'Guarantor 1':'Guarantor 2'}</h2></div><button class="close">×</button></div><div class="profile-search-popup"><p>Enter Aadhaar Number or PAN Number (any one is enough).</p><div class="field"><label>Aadhaar No. / PAN No.</label><input id="loanProfileQuery" placeholder="Enter Aadhaar or PAN"></div><button type="button" class="btn primary" id="searchLoanProfile">Search</button><div id="loanProfileResult"></div></div>`);
-  $('#searchLoanProfile').onclick=()=>{const p=profileMatch($('#loanProfileQuery').value);const out=$('#loanProfileResult');if(!p){out.innerHTML='<div class="loan-no-result">No matching profile found in Profile List.</div>';return;}out.innerHTML=`<div class="loan-found-profile"><div><b>${esc(p.name)}</b><span>${esc(p.phone)}</span></div><div><label>Address</label>${esc(p.address||'—')}</div><div><label>Work</label>${esc(p.work||'—')}</div><button type="button" class="btn primary" id="useLoanProfile">Use This Profile</button></div>`;$('#useLoanProfile').onclick=()=>{window.__loanPersonSelection={role,profile:profileSummary(p)};close();const modalEl=document.getElementById('modal');setTimeout(()=>{},0);reopenAddLoanWithSelection();};};
-}
-function reopenAddLoanWithSelection(){const sel=window.__loanPersonSelection;if(!sel)return; const current=get(K.loans).find(x=>String(x.id)===String(window.__editingLoanId))||null; const data=window.__newLoanDraft||(current?{...current}:{applicant:null,guarantor1:null,guarantor2:null,loanType:"",loanAmount:"",fileCharge:0,repayAmount:"",tenure:"",emi:"",startDate:"",endDate:"",executive:""}); data[sel.role]=sel.profile; window.__newLoanDraft=data; const edit=window.__editingLoanId||""; const reference=window.__referenceLoanId||""; window.__loanPersonSelection=null; addLoanForm(edit,reference,true);}
+function selectLoanPerson(role) {
+  captureAddLoanDraft();
+  modal(`<div class="mhead"><div><div class="ey">Customer Search</div><h2>Search ${role === "applicant" ? "Applicant" : role === "guarantor1" ? "Guarantor 1" : "Guarantor 2"}</h2></div><button class="close" aria-label="Close">X</button></div><div class="profile-search-popup"><p>Type a name, mobile last 4 digits, Aadhaar, or PAN to see matches.</p><div class="field"><label>Name / Mobile last 4 digits / Aadhaar / PAN</label><input id="loanProfileQuery" type="search" placeholder="Type a name, mobile last 4 digits, Aadhaar, or PAN" autocomplete="off"></div><div id="loanProfileResult" aria-live="polite"></div></div>`);
+  const input = $("#loanProfileQuery");
+  const output = $("#loanProfileResult");
+
+  const search = () => {
+    const matches = profileMatches(input.value);
+    if (!String(input.value || "").trim()) {
+      output.innerHTML = '<div class="loan-no-result">Enter a customer name, mobile number, Aadhaar, or PAN.</div>';
+      return;
+    }
+    if (!matches.length) {
+      output.innerHTML = '<div class="loan-no-result">No matching customer found. Check the name or number and try again.</div>';
+      return;
+    }
+    output.innerHTML = `<p class="loan-search-count">${matches.length} customer${matches.length === 1 ? "" : "s"} found</p>${matches.map((profile, index) => `<div class="loan-found-profile"><div><b>${esc(profile.name || "Customer")}</b><span>${esc(profile.phone || "No mobile number")}</span></div><div><label>Aadhaar</label>${esc(profile.aadhaar || "Not provided")}</div><div><label>Address</label>${esc(profile.address || "Not provided")}</div><button type="button" class="btn primary use-loan-profile" data-profile-index="${index}">Use This Customer</button></div>`).join("")}`;
+    output.querySelectorAll(".use-loan-profile").forEach(button => {
+      button.onclick = () => {
+        const profile = matches[Number(button.dataset.profileIndex)];
+        if (!profile) return;
+        window.__loanPersonSelection = { role, profile: profileSummary(profile) };
+        close();
+        reopenAddLoanWithSelection();
+      };
+    });
+  };
+  input.addEventListener("input", search);
+  input.focus();
+  input.addEventListener("keydown", event => {
+    if (event.key === "Enter") { event.preventDefault(); search(); }
+  });
+}function reopenAddLoanWithSelection(){const sel=window.__loanPersonSelection;if(!sel)return; const current=get(K.loans).find(x=>String(x.id)===String(window.__editingLoanId))||null; const data=window.__newLoanDraft||(current?{...current}:{applicant:null,guarantor1:null,guarantor2:null,loanType:"",loanAmount:"",fileCharge:0,disbursementMode:"",disbursementAccountId:"",repayAmount:"",tenure:"",emi:"",startDate:"",endDate:"",executive:""}); data[sel.role]=sel.profile; window.__newLoanDraft=data; const edit=window.__editingLoanId||""; const reference=window.__referenceLoanId||""; window.__loanPersonSelection=null; addLoanForm(edit,reference,true);}
 function viewLoanPerson(role){const id=window.__activeAddLoanId;const loan=get(K.loans).find(x=>String(x.id)===String(id));const p=window.__newLoanDraft?.[role]||loan?.[role];if(p)viewProfileObject(p,role==='applicant'?'Applicant Details':role==='guarantor1'?'Guarantor 1 Details':'Guarantor 2 Details');}
-function viewProfileObject(x,title){modal(`<div class="mhead"><div><div class="ey">Profile List</div><h2>${title}</h2></div><button class="close">×</button></div><div class="profile-view"><div class="profile-view-section"><h3>Personal Details</h3><div class="profile-view-grid">${[['Name',x.name],['Age',x.age],['Contact Number',x.phone],['Email',x.email],['Address',x.address],['Work',x.work],['Work Place',x.workPlace],['Office Contact Number',x.officePhone],['Aadhaar No.',x.aadhaar],['PAN No.',x.pan]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1]||'—')}</b></div>`).join('')}</div></div>${profileViewSections(x)}</div><div class="foot"><button class="btn secondary close">Close</button></div>`);hydrateProfileViewImages();}
+function viewProfileObject(x,title){modal(`<div class="mhead"><div><div class="ey">Customer List</div><h2>${title}</h2></div><button class="close">×</button></div><div class="profile-view"><div class="profile-view-section"><h3>Personal Details</h3><div class="profile-view-grid">${[['Name',x.name],['Age',x.age],['Contact Number',x.phone],['Email',x.email],['Address',x.address],['Area / Route',x.routeName],['Work',x.work],['Work Place',x.workPlace],['Office Contact Number',x.officePhone],['Aadhaar No.',x.aadhaar],['PAN No.',x.pan]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1]||'—')}</b></div>`).join('')}</div></div>${profileViewSections(x)}</div><div class="foot"><button class="btn secondary close">Close</button></div>`);hydrateProfileViewImages();}
 function loanExecutiveNames(loan = {}) {
   const executives = get(K.e) || [];
   const map = new Map(executives.map(ex => [String(ex.executive_id ?? ex.id), ex.name]));
@@ -2236,7 +2594,7 @@ function loanExecutiveNames(loan = {}) {
   return names.join(', ');
 }
 
-function viewAddLoan(id){const x=get(K.loans).find(v=>String(v.id)===String(id));if(!x)return;window.__activeAddLoanId=id;window.__editingLoanId=id;const executiveNames=loanExecutiveNames(x);modal(`<div class="mhead"><div><div class="ey">Loan Management</div><h2>Loan Details</h2></div><button class="close">×</button></div><div class="loan-view-wrap"><div class="loan-party-grid">${addLoanPersonCard('applicant',x.applicant)}${addLoanPersonCard('guarantor1',x.guarantor1)}${addLoanPersonCard('guarantor2',x.guarantor2)}</div><div class="profile-view-section"><h3>Loan Details</h3><div class="profile-view-grid">${[['Loan ID',x.id],['Prefix Loan',x.prefixLoanId||'Manual Entry'],['Loan Type',x.loanType],['Given Amount',money(x.loanAmount)],['File Charge',money(x.fileCharge ?? 0)],['Repay Amount',money(x.repayAmount)],['Penalty on Short Payment',money(x.penaltyFee ?? 0)],['Tenure',x.tenure+' Days'],['EMI',money(x.emi)],['Start Date',x.startDate],['End Date',x.endDate],['Executive',executiveNames || x.executive]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1]||'—')}</b></div>`).join('')}</div></div></div><div class="foot"><button class="btn secondary close">Close</button></div>`);hydrateLoanPersonImages();}
+function viewAddLoan(id){const x=get(K.loans).find(v=>String(v.id)===String(id));if(!x)return;window.__activeAddLoanId=id;window.__editingLoanId=id;const executiveNames=loanExecutiveNames(x);modal(`<div class="mhead"><div><div class="ey">Loan Management</div><h2>Loan Details</h2></div><button class="close">×</button></div><div class="loan-view-wrap"><div class="loan-party-grid">${addLoanPersonCard('applicant',x.applicant)}${addLoanPersonCard('guarantor1',x.guarantor1)}${addLoanPersonCard('guarantor2',x.guarantor2)}</div><div class="profile-view-section"><h3>Loan Details</h3><div class="profile-view-grid">${[['Loan ID',x.id],['Loan Plan',get(K.p).find(plan=>String(plan.id)===String(x.prefixLoanId))?.planName || x.prefixLoanId || 'Manual Entry'],['Loan Type',x.loanType],['Given Amount',money(x.loanAmount)],['File Charge',money(x.fileCharge ?? 0)],['Disbursement Mode',x.disbursementMode || '�'],['Disbursement From Account',get(K.e).find(account=>String(account.executive_id ?? account.id)===String(x.disbursementAccountId))?.name || '�'],['Repay Amount',money(x.repayAmount)],['Penalty on Short Payment',money(x.penaltyFee ?? 0)],['Tenure',x.tenure+' Days'],['EMI',money(x.emi)],['Start Date',formatDateDMY(x.startDate)],['End Date',formatDateDMY(x.endDate)],['Executive',executiveNames || x.executive]].map(a=>`<div><label>${a[0]}</label><b>${esc(a[1]||'—')}</b></div>`).join('')}</div></div></div><div class="foot"><button class="btn secondary close">Close</button></div>`);hydrateLoanPersonImages();hydrateSelectedLoanPersonSummaries();}
 async function approveAddedLoan(id) {
   try {
     const response = await apiFetch(`/api/loans/${encodeURIComponent(id)}/approve`, { method: "POST" });
@@ -2264,10 +2622,7 @@ async function deleteAddLoan(id){
 
 
 function paymentDateDisplay(value) {
-  if (!value) return "—";
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return String(value).slice(0, 10);
-  return d.toLocaleDateString("en-GB");
+  return value ? formatDateDMY(value) : "—";
 }
 
 function paymentDateInput(value) {
@@ -2281,7 +2636,7 @@ function paymentField(label, name, value, opts = {}) {
   const type = opts.type || "number";
   const readonly = opts.readonly ? "readonly" : "";
   const step = type === "number" ? 'step="0.01" min="0"' : "";
-  return `<div class="field"><label>${label}</label><input type="${type}" name="${name}" value="${esc(value ?? "")}" ${step} ${readonly}></div>`;
+  return `<div class="field"><label>${label}</label><input type="${type}" name="${name}" value="${esc(value ?? "")}" ${step} ${readonly}>${type === "date" ? `<small class="date-format-hint">DD/MM/YYYY</small>` : ""}</div>`;
 }
 
 async function openPayment(loanId, paymentId = "") {
@@ -2653,7 +3008,9 @@ async function initApp() {
   }
 
   applyRolePermissions();
-  await bootstrapDatabase();
+  showDatabaseLoadingState();
+  const loaded = await bootstrapDatabase();
+  if (!loaded) return showDatabaseUnavailableState();
   render(history.state?.loanPortalPage || "dashboard", true);
 }
 
