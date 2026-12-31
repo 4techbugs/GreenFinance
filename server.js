@@ -292,6 +292,63 @@ async function getAuthenticatedUser(req, pool) {
 function isSuperAdmin(user) { return String(user?.role || '').trim().toLowerCase() === 'superadmin'; }
 function isAdmin(user) { return ['admin', 'superadmin'].includes(String(user?.role || '').trim().toLowerCase()); }
 
+async function getWalletBalance(db, executiveId) {
+  const request = db instanceof sql.Transaction ? new sql.Request(db) : db.request();
+  const result = await request.input("executive_id", sql.Int, Number(executiveId)).query(`
+    SELECT
+      ISNULL((SELECT SUM(amount) FROM dbo.admin_wallet_credit WHERE executive_id=@executive_id), 0)
+      + ISNULL((SELECT SUM(amount) FROM dbo.transaction_tb WHERE to_ac=@executive_id AND from_loan IS NULL AND to_loan IS NULL), 0)
+      - ISNULL((SELECT SUM(amount) FROM dbo.transaction_tb WHERE from_ac=@executive_id AND from_loan IS NULL AND to_loan IS NULL), 0)
+      + ISNULL((SELECT SUM(amount) FROM dbo.transaction_tb WHERE to_ac=@executive_id AND from_loan IS NOT NULL), 0)
+      - ISNULL((SELECT SUM(amount) FROM dbo.transaction_tb WHERE from_ac=@executive_id AND to_loan IS NOT NULL), 0)
+      AS wallet_balance;
+  `);
+  return Number(result.recordset[0]?.wallet_balance || 0);
+}
+
+function normalizeWalletMode(value) {
+  const mode = String(value || "").trim().toLowerCase();
+  if (mode === "cash") return "Cash";
+  if (["online", "bank", "upi", "upi / bank transfer"].includes(mode)) return "Online";
+  return null;
+}
+
+async function getWalletModeBalances(db, executiveId) {
+  const request = db instanceof sql.Transaction ? new sql.Request(db) : db.request();
+  const result = await request.input("executive_id", sql.Int, Number(executiveId)).query(`
+    SELECT
+      ISNULL(SUM(CASE WHEN wallet_mode=N'Cash' AND direction=N'Credit' AND source_type<>N'AdminCredit' THEN amount
+                      WHEN wallet_mode=N'Cash' AND direction=N'Debit' THEN -amount ELSE 0 END), 0)
+        + ISNULL((SELECT SUM(amount) FROM dbo.admin_wallet_credit WHERE executive_id=@executive_id AND payment_mode=N'Cash'), 0) AS cash_balance,
+      ISNULL(SUM(CASE WHEN wallet_mode=N'Online' AND direction=N'Credit' AND source_type<>N'AdminCredit' THEN amount
+                      WHEN wallet_mode=N'Online' AND direction=N'Debit' THEN -amount ELSE 0 END), 0)
+        + ISNULL((SELECT SUM(amount) FROM dbo.admin_wallet_credit WHERE executive_id=@executive_id AND payment_mode=N'Online'), 0) AS online_balance
+    FROM dbo.executive_wallet_mode_ledger
+    WHERE executive_id=@executive_id;
+  `);
+  return {
+    cash: Number(result.recordset[0]?.cash_balance || 0),
+    online: Number(result.recordset[0]?.online_balance || 0)
+  };
+}
+
+async function recordWalletModeEntry(db, { executiveId, amount, mode, direction, sourceType, referenceId = null, createdBy = null }) {
+  const request = db instanceof sql.Transaction ? new sql.Request(db) : db.request();
+  await request
+    .input("executive_id", sql.Int, Number(executiveId))
+    .input("amount", sql.Decimal(18, 2), Math.abs(Number(amount) || 0))
+    .input("wallet_mode", sql.NVarChar(10), normalizeWalletMode(mode) || "Cash")
+    .input("direction", sql.NVarChar(10), direction === "Debit" ? "Debit" : "Credit")
+    .input("source_type", sql.NVarChar(30), String(sourceType || "Wallet"))
+    .input("reference_id", sql.NVarChar(100), referenceId == null ? null : String(referenceId))
+    .input("created_by", sql.Int, createdBy == null ? null : Number(createdBy))
+    .query(`
+      INSERT INTO dbo.executive_wallet_mode_ledger
+        (executive_id, wallet_mode, direction, amount, source_type, reference_id, created_by)
+      VALUES (@executive_id, @wallet_mode, @direction, @amount, @source_type, @reference_id, @created_by);
+    `);
+}
+
 async function requireUser(req, res, pool) {
   const user = await getAuthenticatedUser(req, pool);
   if (!user) { res.status(401).json({ ok: false, error: "Authentication required or account is inactive." }); return null; }
@@ -330,6 +387,62 @@ async function initializeDatabaseSchema() {
           ON dbo.executive_login_audit(executive_id, login_time DESC, login_id DESC);
       END;
 
+      IF OBJECT_ID(N'dbo.admin_wallet_credit', N'U') IS NULL
+      BEGIN
+        CREATE TABLE dbo.admin_wallet_credit (
+          credit_id BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_admin_wallet_credit PRIMARY KEY,
+          executive_id INT NOT NULL,
+          amount DECIMAL(18,2) NOT NULL,
+          payment_mode NVARCHAR(10) NOT NULL CONSTRAINT DF_admin_wallet_credit_mode DEFAULT N'Cash',
+          created_by INT NOT NULL,
+          created_at DATETIME2 NOT NULL CONSTRAINT DF_admin_wallet_credit_created DEFAULT SYSDATETIME()
+        );
+        CREATE INDEX IX_admin_wallet_credit_executive ON dbo.admin_wallet_credit(executive_id, created_at);
+      END;
+
+      IF COL_LENGTH(N'dbo.admin_wallet_credit', N'payment_mode') IS NULL
+        ALTER TABLE dbo.admin_wallet_credit ADD payment_mode NVARCHAR(10) NOT NULL
+          CONSTRAINT DF_admin_wallet_credit_mode_migration DEFAULT N'Cash' WITH VALUES;
+
+      IF OBJECT_ID(N'dbo.wallet_transfer_request', N'U') IS NULL
+      BEGIN
+        CREATE TABLE dbo.wallet_transfer_request (
+          transfer_id BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_wallet_transfer_request PRIMARY KEY,
+          from_executive_id INT NOT NULL,
+          to_executive_id INT NOT NULL,
+          amount DECIMAL(18,2) NOT NULL,
+          payment_mode NVARCHAR(10) NOT NULL CONSTRAINT DF_wallet_transfer_request_mode DEFAULT N'Cash',
+          remark NVARCHAR(1000) NULL,
+          status NVARCHAR(20) NOT NULL CONSTRAINT DF_wallet_transfer_request_status DEFAULT N'Pending',
+          requested_at DATETIME2 NOT NULL CONSTRAINT DF_wallet_transfer_request_requested DEFAULT SYSDATETIME(),
+          decided_by INT NULL,
+          decided_at DATETIME2 NULL
+        );
+        CREATE INDEX IX_wallet_transfer_request_recipient_status
+          ON dbo.wallet_transfer_request(to_executive_id, status, requested_at DESC);
+      END;
+
+      IF COL_LENGTH(N'dbo.wallet_transfer_request', N'payment_mode') IS NULL
+        ALTER TABLE dbo.wallet_transfer_request ADD payment_mode NVARCHAR(10) NOT NULL
+          CONSTRAINT DF_wallet_transfer_request_mode_migration DEFAULT N'Cash' WITH VALUES;
+
+      IF OBJECT_ID(N'dbo.executive_wallet_mode_ledger', N'U') IS NULL
+      BEGIN
+        CREATE TABLE dbo.executive_wallet_mode_ledger (
+          entry_id BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_executive_wallet_mode_ledger PRIMARY KEY,
+          executive_id INT NOT NULL,
+          wallet_mode NVARCHAR(10) NOT NULL,
+          direction NVARCHAR(10) NOT NULL,
+          amount DECIMAL(18,2) NOT NULL,
+          source_type NVARCHAR(30) NOT NULL,
+          reference_id NVARCHAR(100) NULL,
+          created_by INT NULL,
+          created_at DATETIME2 NOT NULL CONSTRAINT DF_executive_wallet_mode_ledger_created DEFAULT SYSDATETIME()
+        );
+        CREATE INDEX IX_executive_wallet_mode_ledger_account_mode
+          ON dbo.executive_wallet_mode_ledger(executive_id, wallet_mode, entry_id);
+      END;
+
       IF OBJECT_ID(N'dbo.tb_loan_payment', N'U') IS NULL
       BEGIN
         CREATE TABLE dbo.tb_loan_payment (
@@ -365,12 +478,17 @@ async function initializeDatabaseSchema() {
           emi_amount DECIMAL(18,2) NOT NULL CONSTRAINT DF_tb_loan_payment_receipt_emi DEFAULT (0),
           penalty_amount DECIMAL(18,2) NOT NULL CONSTRAINT DF_tb_loan_payment_receipt_penalty DEFAULT (0),
           discount_amount DECIMAL(18,2) NOT NULL CONSTRAINT DF_tb_loan_payment_receipt_discount DEFAULT (0),
+          payment_mode NVARCHAR(10) NOT NULL CONSTRAINT DF_tb_loan_payment_receipt_mode DEFAULT N'Cash',
           received_by INT NOT NULL,
           created_at DATETIME2 NOT NULL CONSTRAINT DF_tb_loan_payment_receipt_created DEFAULT SYSDATETIME()
         );
         CREATE INDEX IX_tb_loan_payment_receipt_date_user
           ON dbo.tb_loan_payment_receipt(receipt_date, received_by);
       END;
+
+      IF COL_LENGTH(N'dbo.tb_loan_payment_receipt', N'payment_mode') IS NULL
+        ALTER TABLE dbo.tb_loan_payment_receipt ADD payment_mode NVARCHAR(10) NOT NULL
+          CONSTRAINT DF_tb_loan_payment_receipt_mode_migration DEFAULT N'Cash' WITH VALUES;
 
       IF OBJECT_ID(N'dbo.tb_loan_payment', N'U') IS NOT NULL
       BEGIN
@@ -403,6 +521,22 @@ async function initializeDatabaseSchema() {
         END;
       END;
     `);
+
+    const accountRows = await pool.request().query(`SELECT executive_id FROM dbo.executives;`);
+    for (const account of accountRows.recordset) {
+      const existingModeEntries = await pool.request()
+        .input("executive_id", sql.Int, Number(account.executive_id))
+        .query(`SELECT TOP 1 entry_id FROM dbo.executive_wallet_mode_ledger WHERE executive_id=@executive_id;`);
+      if (existingModeEntries.recordset.length) continue;
+      const openingBalance = await getWalletBalance(pool, Number(account.executive_id));
+      await recordWalletModeEntry(pool, {
+        executiveId: Number(account.executive_id),
+        amount: Math.abs(openingBalance),
+        mode: "Cash",
+        direction: openingBalance < 0 ? "Debit" : "Credit",
+        sourceType: "Opening"
+      });
+    }
   } catch (error) {
     console.error("Payment schema init failed:", error);
     databaseSchemaPromise = null;
@@ -747,7 +881,19 @@ app.get("/api/bootstrap", async (req, res) => {
     await Promise.all(tables.map(async meta => {
       try {
         const request = pool.request();
-        const query = (meta.key === "gf_profiles" && !isAdmin(user))
+        const query = meta.key === "la_exec"
+          ? `SELECT e.*,
+                    last_login.login_time AS last_login_time,
+                    last_login.device AS last_login_device,
+                    last_login.ip_address AS last_login_ip
+             FROM dbo.executives AS e
+             OUTER APPLY (
+               SELECT TOP 1 a.login_time, a.device, a.ip_address
+               FROM dbo.executive_login_audit AS a
+               WHERE a.executive_id = e.executive_id
+               ORDER BY a.login_time DESC, a.login_id DESC
+             ) AS last_login;`
+          : (meta.key === "gf_profiles" && !isAdmin(user))
           ? `SELECT p.* FROM dbo.profiles AS p
              WHERE EXISTS (
                SELECT 1 FROM dbo.added_loans AS l
@@ -817,9 +963,96 @@ app.get("/api/bootstrap", async (req, res) => {
       }
     }));
 
+    const wallets = await pool.request()
+      .input("is_admin", sql.Bit, isAdmin(user) ? 1 : 0)
+      .input("executive_id", sql.Int, Number(user.id))
+      .query(`
+        SELECT e.executive_id, e.full_name AS name,
+          ISNULL(collected.amount, 0) AS collected,
+          ISNULL(submitted.amount, 0) AS submitted,
+          ISNULL(received.amount, 0) AS transfers_received,
+          ISNULL(sent.amount, 0) AS transfers_sent,
+          ISNULL(disbursed.amount, 0) AS loans_disbursed,
+          ISNULL(credits.amount, 0) AS wallet_credits,
+          ISNULL(modes.cash_balance, 0) AS cash_balance,
+          ISNULL(modes.online_balance, 0) AS online_balance
+        FROM dbo.executives e
+        OUTER APPLY (SELECT SUM(t.amount) AS amount FROM dbo.transaction_tb t WHERE t.to_ac=e.executive_id AND t.from_loan IS NOT NULL) collected
+        OUTER APPLY (SELECT SUM(t.amount) AS amount FROM dbo.transaction_tb t JOIN dbo.executives target ON target.executive_id=t.to_ac WHERE t.from_ac=e.executive_id AND t.from_loan IS NULL AND t.to_loan IS NULL AND LOWER(LTRIM(RTRIM(ISNULL(target.role,N'')))) IN (N'admin',N'superadmin')) submitted
+        OUTER APPLY (SELECT SUM(t.amount) AS amount FROM dbo.transaction_tb t WHERE t.to_ac=e.executive_id AND t.from_loan IS NULL AND t.to_loan IS NULL) received
+        OUTER APPLY (SELECT SUM(t.amount) AS amount FROM dbo.transaction_tb t WHERE t.from_ac=e.executive_id AND t.from_loan IS NULL AND t.to_loan IS NULL) sent
+        OUTER APPLY (SELECT SUM(t.amount) AS amount FROM dbo.transaction_tb t WHERE t.from_ac=e.executive_id AND t.to_loan IS NOT NULL) disbursed
+        OUTER APPLY (SELECT SUM(c.amount) AS amount FROM dbo.admin_wallet_credit c WHERE c.executive_id=e.executive_id) credits
+        OUTER APPLY (
+          SELECT
+            SUM(CASE WHEN wallet_mode=N'Cash' AND direction=N'Credit' AND source_type<>N'AdminCredit' THEN amount WHEN wallet_mode=N'Cash' AND direction=N'Debit' THEN -amount ELSE 0 END)
+              + ISNULL((SELECT SUM(c.amount) FROM dbo.admin_wallet_credit c WHERE c.executive_id=e.executive_id AND c.payment_mode=N'Cash'), 0) AS cash_balance,
+            SUM(CASE WHEN wallet_mode=N'Online' AND direction=N'Credit' AND source_type<>N'AdminCredit' THEN amount WHEN wallet_mode=N'Online' AND direction=N'Debit' THEN -amount ELSE 0 END)
+              + ISNULL((SELECT SUM(c.amount) FROM dbo.admin_wallet_credit c WHERE c.executive_id=e.executive_id AND c.payment_mode=N'Online'), 0) AS online_balance
+          FROM dbo.executive_wallet_mode_ledger
+          WHERE executive_id=e.executive_id
+        ) modes
+        WHERE @is_admin=1 OR e.executive_id=@executive_id;
+      `);
+    out.la_wallet = Object.fromEntries(wallets.recordset.map(row => {
+      const collected = Number(row.collected || 0);
+      const submitted = Number(row.submitted || 0);
+      const walletBalance = Number(row.wallet_credits || 0) + Number(row.transfers_received || 0)
+        + collected - Number(row.transfers_sent || 0) - Number(row.loans_disbursed || 0);
+      return [row.name, {
+        collected, submitted, walletBalance, adminBalance: walletBalance,
+        cashBalance: Number(row.cash_balance || 0), onlineBalance: Number(row.online_balance || 0)
+      }];
+    }));
+
     res.json(out);
   } catch (e) {
     res.status(500).json({ error: e.message });
+  }
+});
+
+app.post("/api/admin-wallet/credit", async (req, res) => {
+  try {
+    await ensureDatabaseSchema();
+    const pool = await getPool();
+    const user = await requireUser(req, res, pool);
+    if (!user) return;
+    if (!isAdmin(user)) return res.status(403).json({ ok: false, error: "Only Admin or Super Admin can add wallet amount." });
+    const amount = Number(req.body?.amount);
+    const paymentMode = normalizeWalletMode(req.body?.mode);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 9999999999999999) {
+      return res.status(400).json({ ok: false, error: "Enter a valid amount greater than zero." });
+    }
+    if (!paymentMode) return res.status(400).json({ ok:false, error:"Select Cash or Online mode." });
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      await new sql.Request(tx)
+        .input("executive_id", sql.Int, Number(user.id))
+        .query(`SELECT executive_id FROM dbo.executives WITH (UPDLOCK, HOLDLOCK) WHERE executive_id=@executive_id;`);
+      const inserted = await new sql.Request(tx)
+        .input("executive_id", sql.Int, Number(user.id))
+        .input("amount", sql.Decimal(18, 2), amount)
+        .input("payment_mode", sql.NVarChar(10), paymentMode)
+        .input("created_by", sql.Int, Number(user.id))
+        .query(`
+          INSERT INTO dbo.admin_wallet_credit(executive_id, amount, payment_mode, created_by)
+          OUTPUT INSERTED.credit_id
+          VALUES(@executive_id, @amount, @payment_mode, @created_by);
+        `);
+      await recordWalletModeEntry(tx, {
+        executiveId: Number(user.id), amount, mode: paymentMode, direction: "Credit",
+        sourceType: "AdminCredit", referenceId: inserted.recordset[0]?.credit_id, createdBy: Number(user.id)
+      });
+      await tx.commit();
+    } catch (error) {
+      try { await tx.rollback(); } catch (_) {}
+      throw error;
+    }
+    const modeBalances = await getWalletModeBalances(pool, user.id);
+    res.json({ ok: true, adminBalance: await getWalletBalance(pool, user.id), cashBalance: modeBalances.cash, onlineBalance: modeBalances.online });
+  } catch (e) {
+    res.status(500).json({ ok: false, error: e.message });
   }
 });
 
@@ -1434,18 +1667,40 @@ app.post("/api/loans/:id/approve", async (req, res) => {
       }
       const activeDisbursementAccount = await new sql.Request(tx)
         .input("account_id", sql.Int, disbursementAccountId)
-        .query(`SELECT TOP 1 executive_id FROM dbo.executives WHERE executive_id=@account_id AND LOWER(LTRIM(RTRIM(ISNULL(status,N'Active'))))=N'active';`);
+        .query(`SELECT TOP 1 executive_id FROM dbo.executives WITH (UPDLOCK, HOLDLOCK) WHERE executive_id=@account_id AND LOWER(LTRIM(RTRIM(ISNULL(status,N'Active'))))=N'active';`);
       if (!activeDisbursementAccount.recordset.length) {
         await tx.rollback();
         return res.status(400).json({ ok: false, error: "Selected disbursement account is no longer active." });
       }
+      const disbursedAmount = Math.max(0, Number(loan.loan_amount) - Number(loan.file_charge || 0));
+      const availableBalance = await getWalletBalance(tx, disbursementAccountId);
+      if (disbursedAmount > availableBalance) {
+        await tx.rollback();
+        return res.status(400).json({ ok: false, error: `Insufficient wallet balance. Available: ₹${availableBalance.toFixed(2)}.` });
+      }
+      const modeBalances = await getWalletModeBalances(tx, disbursementAccountId);
+      const disbursementWalletMode = normalizeWalletMode(loan.disbursement_mode) || "Cash";
+      const availableModeBalance = disbursementWalletMode === "Cash" ? modeBalances.cash : modeBalances.online;
+      if (disbursedAmount > availableModeBalance) {
+        await tx.rollback();
+        return res.status(400).json({ ok:false, error:`Insufficient ${disbursementWalletMode} balance. Available: ₹${availableModeBalance.toFixed(2)}.` });
+      }
       await new sql.Request(tx)
         .input("from_ac", sql.Int, disbursementAccountId)
         .input("to_loan", sql.NVarChar(50), loanId)
-        .input("amount", sql.Decimal(18, 2), Number(loan.loan_amount) - Number(loan.file_charge || 0))
+        .input("amount", sql.Decimal(18, 2), disbursedAmount)
         .input("loan_credit_amount", sql.Decimal(18, 2), Number(loan.loan_amount))
         .input("disbursement_mode", sql.NVarChar(10), String(loan.disbursement_mode || "Cash"))
         .query(`INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, loan_credit_amount, remark) VALUES (CAST(SYSDATETIME() AS date), @from_ac, NULL, NULL, @to_loan, @amount, @loan_credit_amount, N'Loan disbursed via ' + @disbursement_mode);`);
+      await recordWalletModeEntry(tx, {
+        executiveId: disbursementAccountId,
+        amount: disbursedAmount,
+        mode: disbursementWalletMode,
+        direction: "Debit",
+        sourceType: "LoanDisbursement",
+        referenceId: loanId,
+        createdBy: Number(user.id)
+      });
       await new sql.Request(tx)
         .input("loan_id", sql.NVarChar(50), loanId)
         .input("start_date", sql.Date, loan.start_date)
@@ -1928,6 +2183,7 @@ app.post("/api/transactions", async (req, res) => {
     const requestedFromAc = Number(payload.fromAc);
     const fromAc = isAdmin(user) ? requestedFromAc : Number(user.id);
     const amount = Number(payload.amount);
+    const paymentMode = normalizeWalletMode(payload.mode) || "Cash";
     const date = String(payload.date || "").trim();
     const remark = String(payload.remark || "").trim();
 
@@ -1940,7 +2196,7 @@ app.post("/api/transactions", async (req, res) => {
       .input("from_ac", sql.Int, fromAc)
       .input("to_ac", sql.Int, toAc)
       .query(`
-        SELECT executive_id, full_name, status
+        SELECT executive_id, full_name, status, role
         FROM dbo.executives
         WHERE executive_id IN (@from_ac, @to_ac)
           AND LOWER(LTRIM(RTRIM(ISNULL(status, N'Active')))) = N'active';
@@ -1948,30 +2204,313 @@ app.post("/api/transactions", async (req, res) => {
     const activeIds = new Set(accounts.recordset.map(row => Number(row.executive_id)));
     if (!activeIds.has(fromAc)) return res.status(400).json({ ok:false, error:"From A/C is not an active account." });
     if (!activeIds.has(toAc)) return res.status(400).json({ ok:false, error:"To A/C is not an active account." });
+    const targetAccount = accounts.recordset.find(row => Number(row.executive_id) === toAc);
+    if (!isAdmin(user) && ["admin", "superadmin"].includes(String(targetAccount?.role || "").trim().toLowerCase())) {
+      return res.status(409).json({ ok:false, error:"Transfers to Admin or Super Admin require receiver approval. Send a wallet transfer request instead." });
+    }
 
-    const result = await pool.request()
-      .input("date", sql.Date, date)
-      .input("from_ac", sql.Int, fromAc)
-      .input("to_ac", sql.Int, toAc)
-      .input("amount", sql.Decimal(18,2), amount)
-      .input("remark", sql.NVarChar(1000), remark || null)
-      .query(`
-        DECLARE @inserted TABLE (
-          id BIGINT, [date] DATE, fromAc INT, toAc INT,
-          fromLoan NVARCHAR(50), toLoan NVARCHAR(50), amount DECIMAL(18,2), remark NVARCHAR(1000)
-        );
-        INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, remark)
-        OUTPUT INSERTED.id, INSERTED.[date], INSERTED.from_ac, INSERTED.to_ac,
-               INSERTED.from_loan, INSERTED.to_loan, INSERTED.amount, INSERTED.remark
-        INTO @inserted (id, [date], fromAc, toAc, fromLoan, toLoan, amount, remark)
-        VALUES (@date, @from_ac, @to_ac, NULL, NULL, @amount, @remark);
-        SELECT id, [date], fromAc, toAc, fromLoan, toLoan, amount, remark FROM @inserted;
-      `);
-
-    const row = result.recordset[0];
-    res.json({ ok:true, transaction: row });
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      await new sql.Request(tx)
+        .input("from_ac", sql.Int, fromAc)
+        .query(`SELECT executive_id FROM dbo.executives WITH (UPDLOCK, HOLDLOCK) WHERE executive_id=@from_ac;`);
+      const availableBalance = await getWalletBalance(tx, fromAc);
+      if (amount > availableBalance) {
+        await tx.rollback();
+        return res.status(400).json({ ok:false, error:`Insufficient wallet balance. Available: ₹${availableBalance.toFixed(2)}.` });
+      }
+      const modeBalances = await getWalletModeBalances(tx, fromAc);
+      const availableModeBalance = paymentMode === "Cash" ? modeBalances.cash : modeBalances.online;
+      if (amount > availableModeBalance) {
+        await tx.rollback();
+        return res.status(400).json({ ok:false, error:`Insufficient ${paymentMode} balance. Available: ₹${availableModeBalance.toFixed(2)}.` });
+      }
+      const result = await new sql.Request(tx)
+        .input("date", sql.Date, date)
+        .input("from_ac", sql.Int, fromAc)
+        .input("to_ac", sql.Int, toAc)
+        .input("amount", sql.Decimal(18,2), amount)
+        .input("remark", sql.NVarChar(1000), remark || null)
+        .query(`
+          DECLARE @inserted TABLE (
+            id BIGINT, [date] DATE, fromAc INT, toAc INT,
+            fromLoan NVARCHAR(50), toLoan NVARCHAR(50), amount DECIMAL(18,2), remark NVARCHAR(1000)
+          );
+          INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, remark)
+          OUTPUT INSERTED.id, INSERTED.[date], INSERTED.from_ac, INSERTED.to_ac,
+                 INSERTED.from_loan, INSERTED.to_loan, INSERTED.amount, INSERTED.remark
+          INTO @inserted (id, [date], fromAc, toAc, fromLoan, toLoan, amount, remark)
+          VALUES (@date, @from_ac, @to_ac, NULL, NULL, @amount, @remark);
+          SELECT id, [date], fromAc, toAc, amount, remark FROM @inserted;
+        `);
+      const transactionId = result.recordset[0]?.id;
+      await recordWalletModeEntry(tx, {
+        executiveId: fromAc, amount, mode: paymentMode, direction: "Debit",
+        sourceType: "Transfer", referenceId: transactionId, createdBy: Number(user.id)
+      });
+      await recordWalletModeEntry(tx, {
+        executiveId: toAc, amount, mode: paymentMode, direction: "Credit",
+        sourceType: "Transfer", referenceId: transactionId, createdBy: Number(user.id)
+      });
+      await tx.commit();
+      res.json({ ok:true, transaction: result.recordset[0] });
+    } catch (error) {
+      try { await tx.rollback(); } catch (_) {}
+      throw error;
+    }
   } catch (e) {
     res.status(500).json({ ok:false, error:e.message });
+  }
+});
+
+app.post("/api/wallet-transfers", async (req, res) => {
+  const payload = req.body || {};
+  try {
+    await ensureDatabaseSchema();
+    const pool = await getPool();
+    const user = await requireUser(req, res, pool);
+    if (!user) return;
+    if (isAdmin(user)) return res.status(403).json({ ok:false, error:"Only an Executive can request a wallet transfer to Admin." });
+
+    const toAc = Number(payload.toAc);
+    const amount = Number(payload.amount);
+    const paymentMode = normalizeWalletMode(payload.mode);
+    const remark = String(payload.remark || "").trim().slice(0, 1000);
+    if (!Number.isInteger(toAc) || toAc <= 0 || toAc === Number(user.id)) {
+      return res.status(400).json({ ok:false, error:"Select a valid Admin or Super Admin receiver." });
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ ok:false, error:"Amount must be greater than zero." });
+    }
+    if (!paymentMode) return res.status(400).json({ ok:false, error:"Select Cash or Online mode for the transfer." });
+
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      const accounts = await new sql.Request(tx)
+        .input("from_ac", sql.Int, Number(user.id))
+        .input("to_ac", sql.Int, toAc)
+        .query(`
+          SELECT executive_id, full_name, role, status
+          FROM dbo.executives WITH (UPDLOCK, HOLDLOCK)
+          WHERE executive_id IN (@from_ac, @to_ac)
+          ORDER BY executive_id;
+        `);
+      const sender = accounts.recordset.find(row => Number(row.executive_id) === Number(user.id));
+      const receiver = accounts.recordset.find(row => Number(row.executive_id) === toAc);
+      if (!sender || String(sender.status || "Active").trim().toLowerCase() !== "active") {
+        await tx.rollback();
+        return res.status(400).json({ ok:false, error:"Sender account is not active." });
+      }
+      if (!receiver || String(receiver.status || "Active").trim().toLowerCase() !== "active" ||
+          !["admin", "superadmin"].includes(String(receiver.role || "").trim().toLowerCase())) {
+        await tx.rollback();
+        return res.status(400).json({ ok:false, error:"Receiver must be an active Admin or Super Admin." });
+      }
+      const availableBalance = await getWalletBalance(tx, Number(user.id));
+      if (amount > availableBalance) {
+        await tx.rollback();
+        return res.status(400).json({ ok:false, error:`Insufficient wallet balance. Available: ₹${availableBalance.toFixed(2)}.` });
+      }
+      const modeBalances = await getWalletModeBalances(tx, Number(user.id));
+      const availableModeBalance = paymentMode === "Cash" ? modeBalances.cash : modeBalances.online;
+      if (amount > availableModeBalance) {
+        await tx.rollback();
+        return res.status(400).json({ ok:false, error:`Insufficient ${paymentMode} balance. Available: ₹${availableModeBalance.toFixed(2)}.` });
+      }
+
+      const result = await new sql.Request(tx)
+        .input("from_ac", sql.Int, Number(user.id))
+        .input("to_ac", sql.Int, toAc)
+        .input("amount", sql.Decimal(18, 2), amount)
+        .input("payment_mode", sql.NVarChar(10), paymentMode)
+        .input("remark", sql.NVarChar(1000), remark || null)
+        .query(`
+          INSERT INTO dbo.wallet_transfer_request (from_executive_id, to_executive_id, amount, payment_mode, remark)
+          OUTPUT INSERTED.transfer_id AS transferId, INSERTED.status, INSERTED.amount, INSERTED.payment_mode AS mode
+          VALUES (@from_ac, @to_ac, @amount, @payment_mode, @remark);
+        `);
+      await tx.commit();
+      return res.status(201).json({ ok:true, transfer: result.recordset[0] });
+    } catch (error) {
+      try { await tx.rollback(); } catch (_) {}
+      throw error;
+    }
+  } catch (error) {
+    res.status(500).json({ ok:false, error:error.message });
+  }
+});
+
+app.get("/api/wallet-transfers/pending", async (req, res) => {
+  try {
+    await ensureDatabaseSchema();
+    const pool = await getPool();
+    const user = await requireUser(req, res, pool);
+    if (!user) return;
+    if (!isAdmin(user)) return res.status(403).json({ ok:false, error:"Only the receiving Admin or Super Admin can review wallet transfers." });
+    const result = await pool.request()
+      .input("to_ac", sql.Int, Number(user.id))
+      .query(`
+        SELECT t.transfer_id AS transferId, t.amount, t.payment_mode AS mode, t.remark,
+               CONVERT(char(19), t.requested_at, 120) AS requestedAt,
+               t.from_executive_id AS fromExecutiveId, sender.full_name AS fromName,
+               t.to_executive_id AS toExecutiveId, receiver.full_name AS toName
+        FROM dbo.wallet_transfer_request t
+        INNER JOIN dbo.executives sender ON sender.executive_id=t.from_executive_id
+        INNER JOIN dbo.executives receiver ON receiver.executive_id=t.to_executive_id
+        WHERE t.to_executive_id=@to_ac AND t.status=N'Pending'
+        ORDER BY t.requested_at, t.transfer_id;
+      `);
+    res.json({ ok:true, data:result.recordset });
+  } catch (error) {
+    res.status(500).json({ ok:false, error:error.message });
+  }
+});
+
+app.post("/api/wallet-transfers/:id/decision", async (req, res) => {
+  const transferId = Number(req.params.id);
+  const action = String(req.body?.action || "").trim().toLowerCase();
+  try {
+    await ensureDatabaseSchema();
+    const pool = await getPool();
+    const user = await requireUser(req, res, pool);
+    if (!user) return;
+    if (!isAdmin(user)) return res.status(403).json({ ok:false, error:"Only the receiving Admin or Super Admin can approve this transfer." });
+    if (!Number.isSafeInteger(transferId) || transferId <= 0 || !["approve", "reject"].includes(action)) {
+      return res.status(400).json({ ok:false, error:"A valid transfer and decision are required." });
+    }
+
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      const result = await new sql.Request(tx)
+        .input("transfer_id", sql.BigInt, transferId)
+        .query(`SELECT TOP 1 * FROM dbo.wallet_transfer_request WITH (UPDLOCK, HOLDLOCK) WHERE transfer_id=@transfer_id;`);
+      const transfer = result.recordset[0];
+      if (!transfer) {
+        await tx.rollback();
+        return res.status(404).json({ ok:false, error:"Wallet transfer request was not found." });
+      }
+      if (Number(transfer.to_executive_id) !== Number(user.id)) {
+        await tx.rollback();
+        return res.status(403).json({ ok:false, error:"Only the selected receiver can decide this transfer." });
+      }
+      if (String(transfer.status || "") !== "Pending") {
+        await tx.rollback();
+        return res.status(409).json({ ok:false, error:"This transfer request has already been decided." });
+      }
+
+      if (action === "approve") {
+        await new sql.Request(tx)
+          .input("from_ac", sql.Int, Number(transfer.from_executive_id))
+          .input("to_ac", sql.Int, Number(transfer.to_executive_id))
+          .query(`
+            SELECT executive_id FROM dbo.executives WITH (UPDLOCK, HOLDLOCK)
+            WHERE executive_id IN (@from_ac, @to_ac)
+            ORDER BY executive_id;
+          `);
+        const availableBalance = await getWalletBalance(tx, Number(transfer.from_executive_id));
+        if (Number(transfer.amount) > availableBalance) {
+          await tx.rollback();
+          return res.status(409).json({ ok:false, error:`Sender wallet now has only ₹${availableBalance.toFixed(2)}. This request remains pending.` });
+        }
+        const senderModeBalances = await getWalletModeBalances(tx, Number(transfer.from_executive_id));
+        const transferMode = normalizeWalletMode(transfer.payment_mode) || "Cash";
+        const availableTransferMode = transferMode === "Cash" ? senderModeBalances.cash : senderModeBalances.online;
+        if (Number(transfer.amount) > availableTransferMode) {
+          await tx.rollback();
+          return res.status(409).json({ ok:false, error:`Sender wallet now has only ₹${availableTransferMode.toFixed(2)} in ${transferMode}. This request remains pending.` });
+        }
+        const ledgerRemark = [`Wallet transfer #${transferId}`, String(transfer.remark || "").trim()].filter(Boolean).join(" — ").slice(0, 1000);
+        await new sql.Request(tx)
+          .input("from_ac", sql.Int, Number(transfer.from_executive_id))
+          .input("to_ac", sql.Int, Number(transfer.to_executive_id))
+          .input("amount", sql.Decimal(18, 2), Number(transfer.amount))
+          .input("remark", sql.NVarChar(1000), ledgerRemark)
+          .query(`
+            INSERT INTO dbo.transaction_tb ([date], from_ac, to_ac, from_loan, to_loan, amount, remark)
+            VALUES (CAST(SYSDATETIME() AS date), @from_ac, @to_ac, NULL, NULL, @amount, @remark);
+          `);
+        await recordWalletModeEntry(tx, {
+          executiveId: Number(transfer.from_executive_id), amount: Number(transfer.amount),
+          mode: transferMode, direction: "Debit",
+          sourceType: "ApprovedTransfer", referenceId: transferId, createdBy: Number(user.id)
+        });
+        await recordWalletModeEntry(tx, {
+          executiveId: Number(transfer.to_executive_id), amount: Number(transfer.amount),
+          mode: transferMode, direction: "Credit",
+          sourceType: "ApprovedTransfer", referenceId: transferId, createdBy: Number(user.id)
+        });
+      }
+
+      const status = action === "approve" ? "Approved" : "Rejected";
+      await new sql.Request(tx)
+        .input("transfer_id", sql.BigInt, transferId)
+        .input("status", sql.NVarChar(20), status)
+        .input("decided_by", sql.Int, Number(user.id))
+        .query(`
+          UPDATE dbo.wallet_transfer_request
+          SET status=@status, decided_by=@decided_by, decided_at=SYSDATETIME()
+          WHERE transfer_id=@transfer_id AND status=N'Pending';
+        `);
+      await tx.commit();
+      res.json({ ok:true, transferId, status, amount:Number(transfer.amount), mode:normalizeWalletMode(transfer.payment_mode) || "Cash" });
+    } catch (error) {
+      try { await tx.rollback(); } catch (_) {}
+      throw error;
+    }
+  } catch (error) {
+    res.status(500).json({ ok:false, error:error.message });
+  }
+});
+
+app.post("/api/wallet-conversions", async (req, res) => {
+  const payload = req.body || {};
+  try {
+    await ensureDatabaseSchema();
+    const pool = await getPool();
+    const user = await requireUser(req, res, pool);
+    if (!user) return;
+    const fromMode = normalizeWalletMode(payload.fromMode);
+    const toMode = normalizeWalletMode(payload.toMode);
+    const amount = Number(payload.amount);
+    if (!fromMode || !toMode || fromMode === toMode) {
+      return res.status(400).json({ ok:false, error:"Choose Cash and Online as different conversion modes." });
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ ok:false, error:"Amount must be greater than zero." });
+    }
+
+    const tx = new sql.Transaction(pool);
+    await tx.begin();
+    try {
+      await new sql.Request(tx)
+        .input("executive_id", sql.Int, Number(user.id))
+        .query(`SELECT executive_id FROM dbo.executives WITH (UPDLOCK, HOLDLOCK) WHERE executive_id=@executive_id;`);
+      const balances = await getWalletModeBalances(tx, Number(user.id));
+      const available = fromMode === "Cash" ? balances.cash : balances.online;
+      if (amount > available) {
+        await tx.rollback();
+        return res.status(400).json({ ok:false, error:`Insufficient ${fromMode} balance. Available: ₹${available.toFixed(2)}.` });
+      }
+      await recordWalletModeEntry(tx, {
+        executiveId: Number(user.id), amount, mode: fromMode, direction: "Debit",
+        sourceType: "Conversion", createdBy: Number(user.id)
+      });
+      await recordWalletModeEntry(tx, {
+        executiveId: Number(user.id), amount, mode: toMode, direction: "Credit",
+        sourceType: "Conversion", createdBy: Number(user.id)
+      });
+      const updatedBalances = await getWalletModeBalances(tx, Number(user.id));
+      await tx.commit();
+      return res.json({ ok:true, cashBalance: updatedBalances.cash, onlineBalance: updatedBalances.online });
+    } catch (error) {
+      try { await tx.rollback(); } catch (_) {}
+      throw error;
+    }
+  } catch (error) {
+    res.status(500).json({ ok:false, error:error.message });
   }
 });
 
@@ -2015,8 +2554,13 @@ app.get("/api/payments/due-today", async (req, res) => {
       serverDate = serverDate || context.serverDate;
       const scheduledToday = context.rows.find(row => row.payment_date === context.serverDate);
       if (scheduledToday && !["Cancelled", "Closed"].includes(String(scheduledToday.status || ""))) {
-        todayDue += Math.max(0, Number(scheduledToday.paying_amount || 0)) + Math.max(0, Number(scheduledToday.penalty_amount || 0));
-        todayDueCount += 1;
+        const scheduledUnpaid = Math.max(0,
+          Number(scheduledToday.paying_amount || 0) - Number(scheduledToday.receiving_amount || 0)
+        );
+        const scheduledPenalty = Math.max(0, Number(scheduledToday.penalty_amount || 0));
+        const scheduledOutstanding = scheduledUnpaid + scheduledPenalty;
+        todayDue += scheduledOutstanding;
+        if (scheduledOutstanding > 0) todayDueCount += 1;
       }
       const payment = context.current;
       if (!payment) continue;
@@ -2071,7 +2615,7 @@ app.get("/api/payments/due-today", async (req, res) => {
       .input("executive_id", sql.Int, Number(user.id))
       .query(`
         SELECT r.receipt_id, r.loan_id, p.${profileColumns.nameColumn} AS customer_name,
-               r.emi_amount, r.penalty_amount, r.discount_amount,
+               r.emi_amount, r.penalty_amount, r.discount_amount, r.payment_mode,
                r.receipt_date, r.created_at, r.received_by, e.full_name AS received_by_name
         FROM dbo.tb_loan_payment_receipt r
         LEFT JOIN dbo.added_loans l ON l.loan_id = r.loan_id
@@ -2139,6 +2683,13 @@ app.get("/api/payments/loan/:id", async (req, res) => {
     const totalPaid = context.rows.reduce((sum, r) => sum + Math.max(0, Number(r.receiving_amount || 0)), 0);
     const totalRepay = Math.max(0, Number(context.loan.repay_amount || 0));
     const remainingAmount = Math.max(0, totalRepay - totalPaid);
+    const installmentAmount = Math.max(0, Number(context.loan.emi || 0));
+    const originalTenure = Math.max(0, Number(context.loan.tenure || 0));
+    const remainingDays = remainingAmount <= 0 ? 0
+      : installmentAmount > 0 ? Math.ceil(remainingAmount / installmentAmount)
+      : totalRepay > 0 && originalTenure > 0
+        ? Math.ceil((remainingAmount / totalRepay) * originalTenure)
+        : originalTenure;
     const totalPenalty = context.rows.reduce((sum, r) => sum + Math.max(0, Number(r.penalty_amount || 0)), 0);
 
     res.json({
@@ -2151,6 +2702,8 @@ app.get("/api/payments/loan/:id", async (req, res) => {
         repayAmount: totalRepay,
         payAmount: totalPaid,
         remainingAmount,
+        remainingDays,
+        tenure: originalTenure,
         totalPenalty,
         emi: Number(context.loan.emi || 0),
         startDate: context.loan.start_date,
@@ -2177,6 +2730,7 @@ app.post("/api/payments", async (req, res) => {
 
     const executiveId = await validateExecutiveId(pool, payload.executiveId);
     if (!executiveId) return res.status(400).json({ ok: false, error: "Valid logged-in Executive ID is required." });
+    const paymentMode = normalizeWalletMode(payload.paymentMode) || "Cash";
     if (!isAdmin(user) && Number(user.id) !== Number(executiveId)) return res.status(403).json({ ok:false, error:"You can only make payments for your own account." });
     if (!isAdmin(user)) {
       const assigned = await pool.request()
@@ -2296,13 +2850,18 @@ app.post("/api/payments", async (req, res) => {
           .input("emi_amount", sql.Decimal(18, 2), receivingNow)
           .input("penalty_amount", sql.Decimal(18, 2), penaltyPayment)
           .input("discount_amount", sql.Decimal(18, 2), discount)
+          .input("payment_mode", sql.NVarChar(10), paymentMode)
           .input("received_by", sql.Int, executiveId)
           .query(`
             INSERT INTO dbo.tb_loan_payment_receipt
-              (payment_id, loan_id, receipt_date, emi_amount, penalty_amount, discount_amount, received_by)
+              (payment_id, loan_id, receipt_date, emi_amount, penalty_amount, discount_amount, payment_mode, received_by)
             VALUES
-              (@payment_id, @loan_id, CAST(SYSDATETIME() AS date), @emi_amount, @penalty_amount, @discount_amount, @received_by);
+              (@payment_id, @loan_id, CAST(SYSDATETIME() AS date), @emi_amount, @penalty_amount, @discount_amount, @payment_mode, @received_by);
           `);
+        await recordWalletModeEntry(tx, {
+          executiveId, amount: transactionGrandTotal, mode: paymentMode, direction: "Credit",
+          sourceType: "Collection", referenceId: Number(row.payment_id), createdBy: executiveId
+        });
       }
 
       // Recalculate total paid after this payment. Penalties/discounts do not reduce loan principal/repayment balance.

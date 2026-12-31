@@ -335,6 +335,22 @@ async function bootstrapDatabase() {
   }
 }
 
+async function refreshWalletBalances() {
+  try {
+    const response = await apiFetch("/api/bootstrap");
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data || typeof data.la_wallet !== "object" || Array.isArray(data.la_wallet)) {
+      throw new Error(data.error || "Wallet refresh failed.");
+    }
+    APP_DATA[K.w] = data.la_wallet;
+    window.__walletBalancesAvailable = true;
+    return true;
+  } catch (error) {
+    console.warn("Unable to refresh wallet balances", error);
+    return false;
+  }
+}
+
 function showDatabaseLoadingState() {
   const appRoot = document.getElementById("app");
   if (!appRoot) return;
@@ -1250,6 +1266,7 @@ async function newTransactionForm() {
           <div class="field"><label>To A/C</label><select name="toAc" required><option value="">Select To A/C</option>${options}</select></div>
           <div class="field full"><label>Remark</label><textarea name="remark" rows="3" placeholder="Enter transaction remark"></textarea></div>
           <div class="field"><label>Amount</label><input type="number" name="amount" min="0.01" step="0.01" placeholder="Enter amount" required></div>
+          <div class="field"><label>Mode</label><select name="mode" required><option value="Cash">Cash</option><option value="Online">Online</option></select></div>
           <div class="field"><label>Date</label><input type="date" name="date" value="${today}" required></div>
         </div>
         <div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button type="submit" class="btn primary">Submit Transaction</button></div>
@@ -1272,7 +1289,7 @@ async function newTransactionForm() {
         const response = await apiFetch("/api/transactions", {
           method: "POST",
           headers: {"Content-Type":"application/json"},
-          body: JSON.stringify({ fromAc: Number(fromAc), toAc: Number(toAc), amount, date, remark })
+          body: JSON.stringify({ fromAc: Number(fromAc), toAc: Number(toAc), amount, date, remark, mode: String(fd.get("mode") || "Cash") })
         });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(payload.error || "Unable to save transaction.");
@@ -1570,27 +1587,28 @@ function showTodayPenaltyDueDetails() {
 function showDashboardBalanceDetails(type) {
   const session = getSession();
   const wallet = get(K.w) || {};
-  const entries = isAdminUser() ? Object.entries(wallet) : [[session?.name || "My Account", wallet[session?.name] || { collected: 0, submitted: 0 }]];
+  const entries = isAdminUser()
+    ? Object.entries(wallet)
+    : [[session?.name || "My Account", wallet[session?.name] || { collected: 0, submitted: 0 }]];
+  if (window.__walletBalancesAvailable !== true) {
+    showDashboardDetailList("Wallet Balance", "Wallet balances were not included in the database response.", ["Account", "Balance"], [], "Balance details are unavailable. Refresh after the wallet data source is restored.");
+    return;
+  }
   const balances = entries.map(([name, values]) => {
-    const cash = Number(values?.collected || 0) - Number(values?.submitted || 0);
-    return { name, cash };
+    const total = Number(values?.walletBalance ?? (Number(values?.collected || 0) - Number(values?.submitted || 0)));
+    const cash = Number(values?.cashBalance ?? total);
+    const online = Number(values?.onlineBalance || 0);
+    return { name, cash, online, total: cash + online };
   });
-  if (type === "bank") {
-    showDashboardDetailList("Bank Balance", "Bank balance is currently zero", ["Account", "Balance"], [`<tr><td>Bank funds</td><td><b>${money(0)}</b></td></tr>`], "No bank balance is recorded.");
+  if (type === "cash" || type === "online") {
+    const label = type === "cash" ? "Cash" : "Online";
+    const rows = balances.map(item => `<tr><td>${esc(item.name)}</td><td>${money(item[type])}</td></tr>`);
+    showDashboardDetailList(`${label} Balance`, `${label} wallet funds by account`, ["Account", `${label} Balance`], rows, `No ${label.toLowerCase()} balance details are available.`);
     return;
   }
-  if (type !== "bank" && window.__walletBalancesAvailable !== true) {
-    showDashboardDetailList(type === "cash" ? "Cash Balance" : "Total Balance", "Wallet balances were not included in the database response.", ["Account", "Balance"], [], "Balance details are unavailable. Refresh after the wallet data source is restored.");
-    return;
-  }
-  if (type === "cash") {
-    const rows = balances.map(item => `<tr><td>${esc(item.name)}</td><td>${money(item.cash)}</td></tr>`);
-    showDashboardDetailList("Cash Balance", "Cash in hand by account", ["Executive", "Cash In Hand"], rows, "No cash balance details are available.");
-    return;
-  }
-  const rows = balances.map(item => `<tr><td>${esc(item.name)}</td><td>${money(item.cash)}</td><td>${money(0)}</td><td><b>${money(item.cash)}</b></td></tr>`);
-  rows.push(`<tr class="dashboard-detail-total"><td><b>Total</b></td><td><b>${money(balances.reduce((sum, item) => sum + item.cash, 0))}</b></td><td><b>${money(0)}</b></td><td><b>${money(balances.reduce((sum, item) => sum + item.cash, 0))}</b></td></tr>`);
-  showDashboardDetailList("Total Balance", "Cash balance plus bank balance", ["Account", "Cash", "Bank", "Total"], rows, "No balance details are available.");
+  const rows = balances.map(item => `<tr><td>${esc(item.name)}</td><td>${money(item.cash)}</td><td>${money(item.online)}</td><td><b>${money(item.total)}</b></td></tr>`);
+  rows.push(`<tr class="dashboard-detail-total"><td><b>Total</b></td><td><b>${money(balances.reduce((sum, item) => sum + item.cash, 0))}</b></td><td><b>${money(balances.reduce((sum, item) => sum + item.online, 0))}</b></td><td><b>${money(balances.reduce((sum, item) => sum + item.total, 0))}</b></td></tr>`);
+  showDashboardDetailList("Total Balance", "Cash plus Online wallet funds", ["Account", "Cash", "Online", "Total"], rows, "No balance details are available.");
 }
 
 function showDashboardWalletDetails() {
@@ -1600,6 +1618,174 @@ function showDashboardWalletDetails() {
   }
   render("wallet");
 }
+function showAdminWalletDetails() {
+  const session = getSession();
+  if (!session) return;
+  const wallet = get(K.w)?.[session.name] || {};
+  const cash = Number(wallet.cashBalance || 0);
+  const online = Number(wallet.onlineBalance || 0);
+  const total = Number(isAdminUser() ? wallet.adminBalance ?? cash + online : wallet.walletBalance ?? cash + online);
+  modal('<div class="mhead"><div><div class="ey">' + esc(session.name || "My Account") + '</div><h2>Wallet Balance</h2></div><button type="button" class="close">Close</button></div><div class="details"><div class="detail"><label>Total Amount</label><b>' + money(total) + '</b></div><div class="detail"><label>Cash</label><b>' + money(cash) + '</b></div><div class="detail"><label>Online</label><b>' + money(online) + '</b></div></div><div class="foot"><button type="button" class="btn secondary close">Close</button></div>');
+}
+function addAdminWalletAmount() {
+  if (!isAdminUser()) return;
+  modal(`<div class="mhead"><div><div class="ey">My Wallet</div><h2>Add Amount</h2></div><button class="close">x</button></div><form class="form" id="adminWalletCreditForm"><div class="field"><label>Mode</label><select name="mode" required><option value="Cash">Cash</option><option value="Online">Online</option></select></div><div class="field"><label>Amount (Rs)</label><input name="amount" type="number" min="0.01" step="0.01" required autofocus></div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Add to Wallet</button></div></form>`);
+  const form = document.getElementById("adminWalletCreditForm");
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const amount = Number(form.elements.namedItem("amount").value);
+    if (!Number.isFinite(amount) || amount <= 0) return toast("Enter a valid amount greater than zero.");
+    const button = form.querySelector("button.primary");
+    if (button) { button.disabled = true; button.textContent = "Saving..."; }
+    try {
+      const response = await apiFetch("/api/admin-wallet/credit", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ amount, mode: form.elements.namedItem("mode").value })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || "Unable to add wallet amount.");
+      await refreshWalletBalances();
+      close();
+      render("dashboard");
+      toast(`${money(amount)} added to your wallet.`);
+    } catch (error) {
+      if (button) { button.disabled = false; button.textContent = "Add to Wallet"; }
+      toast(error.message || "Unable to add wallet amount.");
+    }
+  };
+}
+async function sendExecutiveWalletAmount() {
+  if (!isExecutiveUser()) return;
+  try {
+    const response = await apiFetch("/api/transaction-accounts");
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || "Unable to load Admin accounts.");
+    const admins = (payload.data || []).filter(account => ["admin", "superadmin"].includes(String(account.role || "").trim().toLowerCase()));
+    if (!admins.length) return toast("No active Admin or Super Admin wallet is available.");
+    const wallet = get(K.w)?.[getSession()?.name] || {};
+    const cashAvailable = Number(wallet.cashBalance || 0);
+    const onlineAvailable = Number(wallet.onlineBalance || 0);
+    modal(`<div class="mhead"><div><div class="ey">Wallet Transfer</div><h2>Send Amount to Admin</h2></div><button class="close">x</button></div><form class="form" id="executiveWalletTransferForm"><div class="grid"><div class="field"><label>Send to</label><select name="toAc" required>${admins.map(account => `<option value="${esc(account.id)}">${esc(account.name)} (${esc(account.role)})</option>`).join("")}</select></div><div class="field"><label>Mode</label><select name="mode" required><option value="">Select Cash or Online</option><option value="Cash">Cash</option><option value="Online">Online</option></select><small id="executiveWalletModeAvailable">Choose a mode to see its available balance.</small></div><div class="field"><label>Amount</label><input name="amount" type="number" min="0.01" step="0.01" max="0" required></div><div class="field full"><label>Remark</label><input name="remark" value="Executive wallet handover"></div></div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Send Amount</button></div></form>`);
+    const form = document.getElementById("executiveWalletTransferForm");
+    const modeSelect = form.elements.namedItem("mode");
+    const amountInput = form.elements.namedItem("amount");
+    const modeAvailable = document.getElementById("executiveWalletModeAvailable");
+    const updateModeAvailable = () => {
+      const available = modeSelect.value === "Cash" ? cashAvailable : modeSelect.value === "Online" ? onlineAvailable : 0;
+      amountInput.max = String(available);
+      modeAvailable.textContent = modeSelect.value ? `Available ${modeSelect.value}: ${money(available)}` : "Choose a mode to see its available balance.";
+    };
+    modeSelect.addEventListener("change", updateModeAvailable);
+    updateModeAvailable();
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const amount = Number(amountInput.value);
+      const mode = modeSelect.value;
+      const max = mode === "Cash" ? cashAvailable : mode === "Online" ? onlineAvailable : 0;
+      if (!mode) return toast("Select Cash or Online mode.");
+      if (!Number.isFinite(amount) || amount <= 0 || amount > max) return toast(`Enter an amount up to ${money(max)} in ${mode}.`);
+      const button = form.querySelector("button.primary");
+      if (button) { button.disabled = true; button.textContent = "Sending..."; }
+      try {
+        const transfer = await apiFetch("/api/wallet-transfers", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ toAc: Number(form.elements.namedItem("toAc").value), amount, mode, remark: form.elements.namedItem("remark").value })
+        });
+        const result = await transfer.json().catch(() => ({}));
+        if (!transfer.ok) throw new Error(result.error || "Wallet transfer failed.");
+        close();
+        await bootstrapDatabase();
+        render("dashboard");
+        toast(`${money(amount)} transfer request submitted. Receiver approval is required before either wallet changes.`);
+      } catch (error) {
+        if (button) { button.disabled = false; button.textContent = "Send Amount"; }
+        toast(error.message || "Wallet transfer failed.");
+      }
+    };
+  } catch (error) {
+    toast(error.message || "Unable to start wallet transfer.");
+  }
+}
+
+
+async function convertWalletMode() {
+  const session = getSession();
+  if (!session?.id) return toast("Please login again.");
+  const wallet = get(K.w)?.[session.name] || {};
+  const cash = Number(wallet.cashBalance ?? wallet.walletBalance ?? 0);
+  const online = Number(wallet.onlineBalance || 0);
+  modal(`<div class="mhead"><div><div class="ey">Wallet Management</div><h2>Convert Cash / Online</h2></div><button class="close">x</button></div>
+    <p>Cash balance: ${money(cash)} | Online balance: ${money(online)}</p>
+    <form class="form" id="walletConversionForm"><div class="grid">
+      <div class="field"><label>Convert From</label><select name="fromMode"><option value="Cash">Cash</option><option value="Online">Online</option></select></div>
+      <div class="field"><label>Convert To</label><select name="toMode"><option value="Online">Online</option><option value="Cash">Cash</option></select></div>
+      <div class="field"><label>Amount</label><input name="amount" type="number" min="0.01" step="0.01" required></div>
+    </div><div class="formfoot"><button type="button" class="btn secondary close">Cancel</button><button class="btn primary">Convert</button></div></form>`);
+  const form = document.getElementById("walletConversionForm");
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const amount = Number(form.elements.namedItem("amount").value);
+    const fromMode = form.elements.namedItem("fromMode").value;
+    const toMode = form.elements.namedItem("toMode").value;
+    const available = fromMode === "Cash" ? cash : online;
+    if (!Number.isFinite(amount) || amount <= 0 || amount > available) return toast(`Enter an amount up to ${money(available)} in ${fromMode}.`);
+    const response = await apiFetch("/api/wallet-conversions", {
+      method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({fromMode, toMode, amount})
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) return toast(result.error || "Wallet conversion failed.");
+    await refreshWalletBalances();
+    close();
+    render("dashboard");
+    toast(`${money(amount)} converted from ${fromMode} to ${toMode}.`);
+  };
+}
+
+async function loadPendingWalletTransfers() {
+  const host = document.getElementById("walletTransferApprovals");
+  if (!host || !isAdminUser()) return;
+  host.innerHTML = `<div class="card"><div class="toolbar"><b>Pending Wallet Transfers</b></div><div class="empty-state">Loading transfer requests...</div></div>`;
+  try {
+    const response = await apiFetch("/api/wallet-transfers/pending");
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || "Unable to load wallet transfer requests.");
+    const requests = Array.isArray(payload.data) ? payload.data : [];
+    const rows = requests.length ? requests.map(item => `<tr>
+      <td>${esc(item.requestedAt || "-")}</td>
+      <td><b>${esc(item.fromName || "Executive")}</b> (ID ${esc(item.fromExecutiveId)})</td>
+      <td>${money(item.amount)}</td>
+      <td>${esc(item.mode || "Cash")}</td>
+      <td>${esc(item.remark || "-")}</td>
+      <td><button class="btn success" onclick="decideWalletTransfer(${Number(item.transferId)}, 'approve')">Approve</button>
+          <button class="btn danger" onclick="decideWalletTransfer(${Number(item.transferId)}, 'reject')">Reject</button></td>
+    </tr>`).join("") : `<tr><td colspan="5">No pending wallet transfers.</td></tr>`;
+    if (host.isConnected) {
+      host.innerHTML = tableCard("Pending Wallet Transfers", ["Requested", "From Executive", "Amount", "Mode", "Remark", "Action"], rows, "walletTransferApprovalsTable");
+    }
+  } catch (error) {
+    if (host.isConnected) host.innerHTML = `<div class="card"><div class="toolbar"><b>Pending Wallet Transfers</b></div><div class="empty-state">${esc(error.message || "Unable to load transfer requests.")}</div></div>`;
+  }
+}
+
+async function decideWalletTransfer(transferId, action) {
+  const label = action === "approve" ? "approve" : "reject";
+  if (!confirm(`Are you sure you want to ${label} this wallet transfer?`)) return;
+  try {
+    const response = await apiFetch(`/api/wallet-transfers/${encodeURIComponent(transferId)}/decision`, {
+      method: "POST",
+      headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({action})
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || "Unable to update wallet transfer.");
+    await refreshWalletBalances();
+    await loadPendingWalletTransfers();
+    toast(action === "approve" ? `${money(result.amount)} ${result.mode || "Cash"} transfer approved. Sender and receiver ${result.mode || "Cash"} wallets are updated.` : "Transfer rejected. Wallet balances are unchanged.");
+  } catch (error) {
+    toast(error.message || "Unable to update wallet transfer.");
+  }
+}
+
 function openTodayDuePayment(loanId) {
   window.__returnToDashboardAfterPayment = true;
   close();
@@ -1663,10 +1849,10 @@ function render(p = "dashboard", fromHistory = false) {
       : [w[session.name] || { collected: 0, submitted: 0 }];
     const totalCollected = walletBalancesAvailable ? walletRows.reduce((total, wallet) => total + Number(wallet?.collected || 0), 0) : null;
     const totalSubmitted = walletBalancesAvailable ? walletRows.reduce((total, wallet) => total + Number(wallet?.submitted || 0), 0) : null;
-    const inHandCash = walletBalancesAvailable ? totalCollected - totalSubmitted : null;
-    const cashBalance = inHandCash;
-    const bankBalance = 0;
-    const totalBalance = cashBalance === null ? null : cashBalance + bankBalance;
+    const inHandCash = walletBalancesAvailable ? (isAdminUser() ? totalCollected - totalSubmitted : Number(w[session.name]?.walletBalance ?? (totalCollected - totalSubmitted))) : null;
+    const cashBalance = walletBalancesAvailable ? (isAdminUser() ? walletRows.reduce((total, row) => total + Number(row?.cashBalance || 0), 0) : Number(w[session.name]?.cashBalance ?? inHandCash)) : null;
+    const onlineBalance = walletBalancesAvailable ? (isAdminUser() ? walletRows.reduce((total, row) => total + Number(row?.onlineBalance || 0), 0) : Number(w[session.name]?.onlineBalance || 0)) : null;
+    const totalBalance = cashBalance === null ? null : cashBalance + onlineBalance;
     const dashboardMoney = amount => amount === null ? "N/A" : money(amount);
     const recentLoans = dashboardLoans.slice().sort((left, right) =>
       (Date.parse(right.savedAt || "") || 0) - (Date.parse(left.savedAt || "") || 0)
@@ -1687,7 +1873,7 @@ function render(p = "dashboard", fromHistory = false) {
     const greeting = isAdminUser() ? "Loan Administration" : `Welcome, ${esc(session.name || "Executive")}`;
 
     h = head("Dashboard", "Loan Management") +
-      `<div class="welcome card"><div><div class="ey">${greeting}</div><h2>Loan Operations Overview</h2><p>Track loan creation, repayments, assignments, and cash handovers.</p></div><div class="dash-date">${formatDateDMY(new Date())}</div></div>
+      `<div class="welcome card"><div><div class="ey">${greeting}</div><h2>Loan Operations Overview</h2><p>Track loan creation, repayments, assignments, and cash handovers.</p></div><div class="welcome-right">${session ? `<div class="card admin-wallet-top-card" role="button" tabindex="0" aria-label="View cash and online wallet balance" onclick="showAdminWalletDetails()" onkeydown="if(event.key==&quot;Enter&quot;||event.key==&quot; &quot;){event.preventDefault();showAdminWalletDetails()}" style="background:linear-gradient(135deg,#eaf7ef,#d8f0df);color:#145b48"><div class="admin-wallet-title" style="color:#145b48"><span class="admin-wallet-icon">&#8377;</span><span>${esc(session.name || "My Account")} Wallet</span></div><strong style="display:block!important;color:#123f32!important;font-size:25px;line-height:1.2;margin:10px 0 12px">${money(Number(isAdminUser() ? w[session.name]?.adminBalance || 0 : w[session.name]?.walletBalance || 0))}</strong>${isAdminUser() ? `<button class="btn" type="button" onclick="event.stopPropagation();addAdminWalletAmount()" style="display:flex;align-items:center;gap:6px;padding:8px 11px;border:0;border-radius:9px;background:#187c48;color:#fff;font-size:11px;font-weight:750"><span aria-hidden="true">+</span> Add Amount</button>` : `<button class="btn" type="button" onclick="event.stopPropagation();sendExecutiveWalletAmount()" style="display:flex;align-items:center;gap:6px;padding:8px 11px;border:0;border-radius:9px;background:#187c48;color:#fff;font-size:11px;font-weight:750"><span aria-hidden="true">&#8599;</span> Send to Admin</button>`}</div>` : ""}<button class="btn secondary" type="button" onclick="convertWalletMode()">Convert Cash / Online</button><div class="dash-date">${formatDateDMY(new Date())}</div></div></div>
        <div class="dashboard-today-grid">
          <div class="card dashboard-today-card due" onclick="showTodayDueList()" role="button" tabindex="0"><span>Today Due</span><strong id="todayDueTotal"><span class="dashboard-metric-spinner" role="status" aria-label="Loading"></span></strong><small id="todayDueCount">Scheduled payments</small></div>
          <div class="card dashboard-today-card collected" onclick="showTodayReceiptDetails('all')" role="button" tabindex="0"><span>Today Collected</span><strong id="todayCollectedTotal"><span class="dashboard-metric-spinner" role="status" aria-label="Loading"></span></strong><small id="todayCollectedCount">Receipts recorded today</small></div>
@@ -1703,11 +1889,11 @@ function render(p = "dashboard", fromHistory = false) {
          </div>
        </section>
        <section class="dashboard-balance-section">
-         <div class="dashboard-balance-heading"><div><div class="ey">Current Funds</div><h2>Account Balance</h2></div><small>Total = Cash + Bank</small></div>
+         <div class="dashboard-balance-heading"><div><div class="ey">Current Funds</div><h2>Account Balance</h2></div><small>Total = Cash + Online</small></div>
          <div class="dashboard-balance-grid">
-           <div class="card dashboard-balance-card total" onclick="showDashboardBalanceDetails('total')"><span>Total Balance</span><strong>${dashboardMoney(totalBalance)}</strong><small>${walletBalancesAvailable ? "Cash plus bank funds" : "Wallet data unavailable"}</small></div>
+           <div class="card dashboard-balance-card total" onclick="showDashboardBalanceDetails('total')"><span>Total Balance</span><strong>${dashboardMoney(totalBalance)}</strong><small>${walletBalancesAvailable ? "Cash plus Online funds" : "Wallet data unavailable"}</small></div>
            <div class="card dashboard-balance-card cash" onclick="showDashboardBalanceDetails('cash')"><span>Cash Balance</span><strong>${dashboardMoney(cashBalance)}</strong><small>${walletBalancesAvailable ? "Cash currently in hand" : "Wallet data unavailable"}</small></div>
-           <div class="card dashboard-balance-card bank" onclick="showDashboardBalanceDetails('bank')"><span>Bank Balance</span><strong>${money(bankBalance)}</strong><small>Bank funds recorded</small></div>
+           <div class="card dashboard-balance-card bank" onclick="showDashboardBalanceDetails('online')"><span>Online Balance</span><strong>${dashboardMoney(onlineBalance)}</strong><small>UPI / bank wallet funds</small></div>
          </div>
        </section>
        <div class="stats dashboard-stats">
@@ -1781,10 +1967,9 @@ function render(p = "dashboard", fromHistory = false) {
       const statusAction = String(x.status) === "Active"
         ? (isOwnSuperAdminAccount ? "" : `<button class="btn danger" onclick="del(K.e,'${esc(x.id)}','executives')">Inactive</button>`)
         : `<button class="btn success" onclick="setExecutiveActive('${esc(x.id)}')">Activate</button>`;
-      const lastLogin = x.last_login_time ? new Date(x.last_login_time).toLocaleString() : "Never";
-      return `<tr><td>${esc(x.executive_id ?? x.id)}</td><td><b>${esc(x.name)}</b></td><td>${esc(x.phone)}</td><td>${badge(x.status)}</td><td>${esc(x.role || "Executive")}</td><td>${esc(lastLogin)}</td><td>${esc(x.last_login_device || "N/A")}</td><td>${esc(x.last_login_ip || "N/A")}</td><td><div class="executive-row-actions"><button class="btn secondary" onclick="viewExec('${esc(x.id)}')">View</button> ${canManageAccount ? `<button class="btn secondary" onclick="execForm('${esc(x.id)}')">Edit</button> ${statusAction}` : ""}</div></td></tr>`;
+      return `<tr><td>${esc(x.executive_id ?? x.id)}</td><td><b>${esc(x.name)}</b></td><td>${esc(x.phone)}</td><td>${badge(x.status)}</td><td>${esc(x.role || "Executive")}</td><td><div class="executive-row-actions"><button class="btn secondary" onclick="showExecutiveLoginInfo('${esc(x.id)}')">Login Info</button><button class="btn secondary" onclick="viewExec('${esc(x.id)}')">View</button> ${canManageAccount ? `<button class="btn secondary" onclick="execForm('${esc(x.id)}')">Edit</button> ${statusAction}` : ""}</div></td></tr>`;
     }).join("");
-    h = head("Executive", "Team Management", `<div style="display:flex;align-items:center;gap:12px">${toggle}<button class="btn primary" onclick="execForm()">＋ Add Executive</button></div>`) + tableCard("Executive List", ["ID", "Name", "Phone Number", "Status", "Role", "Last Login", "Device", "IP Address", "Action"], rows, "et");
+    h = head("Executive", "Team Management", `<div style="display:flex;align-items:center;gap:12px">${toggle}<button class="btn primary" onclick="execForm()">＋ Add Executive</button></div>`) + tableCard("Executive List", ["ID", "Name", "Phone Number", "Status", "Role", "Action"], rows, "et");
   }
 
   if (p === "applications") {
@@ -1826,12 +2011,12 @@ function render(p = "dashboard", fromHistory = false) {
     const session = getSession();
     let d = get(K.loans).filter(x => String(x.status || "Active") === "Active").sort((a,b) => { const aId = Number(String(a.id).match(/(\d+)$/)?.[1] || a.id) || 0; const bId = Number(String(b.id).match(/(\d+)$/)?.[1] || b.id) || 0; return aId - bId || String(a.id).localeCompare(String(b.id), undefined, { numeric: true }); });
     if (isExecutiveUser()) d = d.filter(x => Number(x.assignedExecutiveId) === Number(session.id) || Number(x.executive2Id) === Number(session.id) || Number(x.executive3Id) === Number(session.id) || String(x.executive || "").trim().toLowerCase() === String(session.name || "").trim().toLowerCase());
-    const loanRows = (d || []).map(x => {
+    const loanRows = (d || []).map((x, index) => {
       const applicant = resolveProfileObject(x.applicant);
       const actions = isAdminUser()
         ? `<button class="btn payment-action" onclick="openPayment('${esc(String(x.id))}')">Payment</button> <button class="btn secondary" onclick="viewAddLoan('${esc(String(x.id))}')">View</button> <button class="btn danger" onclick="deleteAddLoan('${esc(String(x.id))}')">Delete</button>`
         : `<button class="btn payment-action" onclick="openPayment('${esc(String(x.id))}')">Payment</button> <button class="btn secondary" onclick="viewAddLoan('${esc(String(x.id))}')">View</button>`;
-      return `<tr><td>${esc(x.id)}</td><td><b>${esc(applicant?.name || "—")}</b></td><td>${money(x.repayAmount)}</td><td>${esc(x.tenure)} Days</td><td>${esc(x.executive)}</td><td>${actions}</td></tr>`;
+      return `<tr><td>${esc(x.id)}</td><td><b>${esc(applicant?.name || "—")}</b></td><td><span data-loan-balance="${index}">${money(x.repayAmount)}</span></td><td><span data-loan-days="${index}" data-loan-original-days="${Number(x.tenure) || 0}" data-loan-original-repay="${Number(x.repayAmount) || 0}" data-loan-emi="${Number(x.emi) || 0}">${esc(x.tenure)} Days</span></td><td>${esc(x.executive)}</td><td>${actions}</td></tr>`;
     }).join("");
     const title = isExecutiveUser() ? "My Assigned Loans" : "Add Loan";
     h = head(title, isExecutiveUser() ? "Assigned Customer Loans" : "Loan Creation", isAdminUser() ? `<button class="btn primary top-add-btn" onclick="addLoanForm()">＋ New Loan</button>` : "") +
@@ -1846,13 +2031,13 @@ function render(p = "dashboard", fromHistory = false) {
       const canApprove = isSuperAdminUser() || Number(x.loanAmount) <= 30000;
       return `<tr><td>${esc(x.id)}</td><td><b>${esc(applicant?.name || "-")}</b></td><td>${money(x.loanAmount)}</td><td>${esc(x.executive || "-")}</td><td>${badge("Pending")}</td><td>${canApprove ? `<button class="btn success" onclick="approveAddedLoan('${esc(String(x.id))}')">Approve &amp; Disburse</button>` : `<small>Requires Super Admin</small>`} <button class="btn secondary" onclick="viewAddLoan('${esc(String(x.id))}')">View</button></td></tr>`;
     }).join("");
-    h = head("Pending Loan Approvals", "Admin: up to Rs 30,000 - Super Admin: any amount") + tableCard("Awaiting Approval", ["Loan ID", "Applicant", "Given Amount", "Executive", "Status", "Action"], rows, "pendingloanstable");
+    h = head("Pending Approvals", "Loan disbursements and executive wallet transfers") + tableCard("Awaiting Loan Approval", ["Loan ID", "Applicant", "Given Amount", "Executive", "Status", "Action"], rows, "pendingloanstable") + `<div id="walletTransferApprovals" style="margin-top:16px"></div>`;
   }
 
   if (p === "closeinactive") {
     if (!isAdminUser()) return render("addloan");
     let d = get(K.loans).filter(x => ["Closed", "Inactive"].includes(String(x.status || ""))).sort((a,b)=>(Date.parse(b.savedAt||"")||0)-(Date.parse(a.savedAt||"")||0));
-    const loanRows = (d || []).map(x => {
+    const loanRows = (d || []).map((x, index) => {
       const applicant = resolveProfileObject(x.applicant);
       const status = String(x.status || "Inactive");
       return `<tr><td>${esc(x.id)}</td><td><b>${esc(applicant?.name || "—")}</b></td><td>${money(x.loanAmount)}</td><td>${money(x.repayAmount)}</td><td>${esc(x.executive)}</td><td>${badge(status)}</td><td><button class="btn primary" onclick="newLoanFromInactive('${esc(String(x.id))}')">New Loan</button> <button class="btn secondary" onclick="viewAddLoan('${esc(String(x.id))}')">View</button></td></tr>`;
@@ -1897,6 +2082,8 @@ function render(p = "dashboard", fromHistory = false) {
     }
   }
   applyCurrentPageSearch();
+  if (p === "addloan" && DB_ONLINE) loadActiveLoanSummaries();
+  if (p === "pendingloans" && isAdminUser()) loadPendingWalletTransfers();
   if (p === "dashboard") refreshTodayDue();
 }
 
@@ -2151,6 +2338,15 @@ async function setExecutiveActive(id) {
     put(K.e, get(K.e).map(v => String(v.id) === String(id) ? normalizeExecutiveRow(data.executive) : v));
     render("executives"); toast("Executive activated");
   } catch(e) { toast(e.message || "Unable to activate executive"); }
+}
+
+function showExecutiveLoginInfo(id) {
+  const executive = get(K.e).find(item => String(item.id) === String(id));
+  if (!executive) return;
+  const loginTime = executive.last_login_time ? new Date(executive.last_login_time).toLocaleString() : "Never logged in";
+  const device = executive.last_login_device || "No device recorded";
+  const ip = executive.last_login_ip || "No IP recorded";
+  modal(`<div class="mhead"><div><div class="ey">Executive Account</div><h2>Last Login Information</h2></div><button class="close">x</button></div><div class="details"><div class="detail"><label>Account</label><b>${esc(executive.name || "Executive")}</b></div><div class="detail"><label>Last Login</label><b>${esc(loginTime)}</b></div><div class="detail"><label>IP Address</label><b>${esc(ip)}</b></div><div class="detail" style="grid-column:1/-1"><label>Device</label><b style="display:block;overflow-wrap:anywhere;line-height:1.5">${esc(device)}</b></div></div><div class="foot"><button class="btn secondary close">Close</button></div>`);
 }
 
 function viewExec(id) {
@@ -2639,6 +2835,40 @@ function paymentField(label, name, value, opts = {}) {
   return `<div class="field"><label>${label}</label><input type="${type}" name="${name}" value="${esc(value ?? "")}" ${step} ${readonly}>${type === "date" ? `<small class="date-format-hint">DD/MM/YYYY</small>` : ""}</div>`;
 }
 
+async function loadActiveLoanSummaries() {
+  if (!DB_ONLINE) return;
+  const session = getSession();
+  if (!session?.id) return;
+  const balanceNodes = [...document.querySelectorAll("[data-loan-balance]")];
+  await Promise.all(balanceNodes.map(async node => {
+    const index = node.dataset.loanBalance;
+    const daysNode = document.querySelector(`[data-loan-days="${index}"]`);
+    const row = node.closest("tr");
+    const loanId = row?.cells[0]?.textContent.trim();
+    if (!loanId) return;
+    try {
+      const query = new URLSearchParams({ executiveId: String(session.id) });
+      const response = await apiFetch(`/api/payments/loan/${encodeURIComponent(loanId)}?${query.toString()}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !node.isConnected) return;
+      const remainingAmount = Number(data.loan?.remainingAmount ?? data.loan?.repayAmount ?? 0);
+      node.textContent = money(remainingAmount);
+      if (daysNode?.isConnected) {
+        const apiDays = Number(data.loan?.remainingDays || 0);
+        const originalDays = Number(daysNode.dataset.loanOriginalDays || 0);
+        const originalRepay = Number(daysNode.dataset.loanOriginalRepay || 0);
+        const emi = Number(data.loan?.emi || daysNode.dataset.loanEmi || 0);
+        const remainingDays = apiDays > 0 || remainingAmount <= 0 ? apiDays
+          : emi > 0 ? Math.ceil(remainingAmount / emi)
+          : originalRepay > 0 ? Math.ceil((remainingAmount / originalRepay) * originalDays)
+          : originalDays;
+        daysNode.textContent = `${remainingDays} Days`;
+      }
+    } catch (error) {
+      console.error("Unable to refresh loan balance", error);
+    }
+  }));
+}
 async function openPayment(loanId, paymentId = "") {
   if (!DB_ONLINE) {
     toast("SQL Server is not connected.");
@@ -2778,6 +3008,7 @@ function renderPaymentModal(data, editPaymentId = "") {
           ${paymentField("Receiving Amount", "receivingAmount", 0)}
           ${paymentField("Penalty Amount", "penaltyAmount", 0)}
           ${paymentField("Discount", "discountAmount", 0)}
+          <div class="field"><label>Received As</label><select name="paymentMode" required><option value="Cash">Cash</option><option value="Online">Online</option></select></div>
         </div>
         <div class="field payment-remark">
           <label>Remark</label>
@@ -2826,6 +3057,7 @@ function renderPaymentModal(data, editPaymentId = "") {
           paymentId: Number(fd.get("paymentId") || 0),
           loanId: fd.get("loanId"),
           receivingAmount,
+          paymentMode: String(fd.get("paymentMode") || "Cash"),
           penaltyAmount,
           discountAmount,
           paymentDate: String(fd.get("todayDate") || ""),
@@ -2835,6 +3067,7 @@ function renderPaymentModal(data, editPaymentId = "") {
       });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || "Unable to save payment.");
+      if (DB_ONLINE) await refreshWalletBalances();
       toast(isEdit ? "Payment updated" : "Payment saved");
       close();
       if (window.__returnToDashboardAfterPayment) {
